@@ -39,8 +39,8 @@ klug always runs. A kernel log reader is what you reach for when the box is alre
 sick, so it depends on as little of the box as it can:
 
 - **Its flags** come off the initial stack, where the kernel put them, so they need no
-  `/proc`, no free file descriptor and no heap. If that ever fails klug falls back on
-  `/proc/self/cmdline`, and if that fails too it dumps the whole log, which holds
+  `/proc`, no free file descriptor and no heap. If that ever fails klug falls back on the
+  standard library's own reader, and if that fails too it dumps the whole log, which holds
   everything a filter would have shown, and says on stderr that the flags were not applied.
 - **The log** comes from `/dev/kmsg`. If that cannot be opened (no `/dev`, as in a chroot
   or a minimal container, or no free file descriptor) klug reads it through `syslog(2)`,

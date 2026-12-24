@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-24 (cyrius 6.7.24)
+
+Toolchain **6.7.18 → 6.7.24** with a vendored-`lib/` re-sync. klug's own code did not change: `src/` differs only in
+comments, and both binaries are byte-identical with and without that edit. Its behaviour did not change either. Tests
+**347 → 351**. The binaries shrank, `build/klug` 165,896 → 94,064 B · `build/klug_agnos` 182,232 → 105,984 B, and both
+reproduce byte-for-byte from a pristine copy of the tree.
+
+### Changed
+
+- **Toolchain `6.7.18` → `6.7.24`**, the pin agnos 1.58.2 is on.
+  - **The size.** Zeroed globals left the file at 6.7.20, so klug's 64 KB buffer is `.bss` now and no longer 64 KB of
+    zeros on disk. The rest is a better code generator: klug's own fns went from 2,704 to 1,835 instructions on agnos,
+    and from 3,264 to 2,239 on Linux.
+  - **That makes klug rely on the agnos loader clearing `.bss`.** It does: both loaders in agnos's `kernel/core/elf.cyr`
+    zero each page before copying file bytes into it (read at agnos 1.58.2).
+  - **`args_init` reads the initial stack on Linux too** (6.7.21), so upstream has closed the `/proc` dependency 0.3.1
+    worked around. klug still reads the stack itself first, in place: `args_init` copies argv into a new mapping, which
+    a box short of address space can refuse. The comments, the README and `ci.yml` said `args_init` reads `/proc`, and
+    now say what it does.
+- **Vendored `lib/` re-synced: 25 → 27 files.** All 27 byte-match the 6.7.24 snapshot, and `cyrius deps --locked` and
+  `--verify` are clean. 23 changed; `args_agnos` and `fnptr` did not. `alloc_scope.cyr` and `mmap.cyr` are new, pulled in
+  by `alloc` and `args`. What klug reaches:
+  - `string`: `strlen` and `streq` were rewritten to compare a word at a time, and `println` sends its text and newline in
+    one write where it made two. `klug --help` prints the same bytes.
+  - `syscalls_*`: no number moved on x86_64 Linux or agnos (agnos gained 112 to 116), and the wrappers klug calls are
+    unchanged there.
+- **⚠ Moving the pin now takes `cyrius deps`, not `cyrius lib sync`.** `lib sync` and `cyrius update` refuse once the pin
+  has moved, because `lib/poison.cyr` is outside the closure they copy, and they change nothing. `cyrius deps`, or any
+  `cyrius build`, syncs all 27. `.gitignore`'s note says so.
+
+### Fixed
+
+- **Three test assertions that the new `args_init` broke.** They took away every file descriptor to make `args_init` fail,
+  and it no longer needs one. The harness now zeroes `_args_sp0` first, upstream's documented way to drive the `/proc`
+  read, so the failure is real again and `/proc` is still an independent check on klug's stack walk. New row: the walk
+  lands exactly where the compiler parked the stack.
+
+### Verified
+
+- **`build/klug_agnos` was executed**, on Linux under `ptrace`, with the four agnos syscalls klug uses emulated and every
+  caller-saved register trashed after each one. Over 1,143 combinations of log, flags and write
+  behaviour (full, 4,080 B short writes with backpressure, failing, stalled, a failed `klug#36`) it matches the 0.3.2
+  binary in stdout, stderr, exit code and syscalls, apart from `--help`'s write count. A one-line mutant fails the run.
+  - This replaces the instruction-by-instruction comparison of earlier bumps, which the new code generator made useless.
+- **On the real kernel**, 7.3.9 in KVM as root: `ci.yml`'s Smoke step passes verbatim, and the 0.3.1 binary fails it.
+  Full, `-w` and `-e` match 0.3.2's byte for byte from `/dev/kmsg` (146,817 B) and from `syslog(2)` (145,943 B).
+- **Healthy, and with `/proc`, the heap, the file descriptors, or `/dev` and `/proc` together taken away:** 43 runs over a
+  fake log match 0.3.2 in stdout, stderr and exit code.
+- `cyrius audit`: fmt, lint and tests are clean. It still exits 1 on the docs stage, over the same 71 test fns.
+- The 6.7.19–6.7.24 upgrade notes were searched for what klug uses, not read one by one. The runs above are what clear
+  the rest.
+- **Not run:** `build/klug_agnos` on agnos itself.
+
 ## [0.3.2] - 2026-11-01 (klug reads the log with no /dev, no /proc, no heap and no free fd)
 
 klug now goes without a log only when the kernel itself refuses it. Two gaps closed: a box short of memory killed klug

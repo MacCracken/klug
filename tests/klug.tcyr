@@ -939,7 +939,7 @@ fn test_args_pick_reads_the_flags_off_the_stack() {
 
 fn test_args_pick_falls_back_to_lib_args() {
     klug_stack_args = 0;
-    assert_eq(klug_args_pick(0), 0, "step 2: no stack, and /proc is fine here");
+    assert_eq(klug_args_pick(0), 0, "step 2: no stack, and lib/args.cyr is fine here");
     assert_eq(klug_stack_args, 0, "step 2: lib/args.cyr's copy");
     assert_eq(klug_argc(), argc(), "step 2: klug_argc is argc");
     assert_eq(klug_argv(0), argv(0), "step 2: klug_argv is argv");
@@ -1009,14 +1009,36 @@ fn test_frame_walk_will_not_chase_a_wild_rbp() {
     return 0;
 }
 
+# Since cyrius 6.7.21 args_init reads the initial stack, through the `_args_sp0` the compiler parks
+# at entry, and opens /proc/self/cmdline only where that is 0. Zeroing it is upstream's own way to
+# drive the /proc read. The rows below need that read: it is the kernel's answer by another road,
+# so it can check klug's stack walk, and it can really fail. Paired, like _fds_off / _fds_on.
+var _sp0_keep = 0;
+
+fn _sp0_off(): i64 {
+    assert(_args_sp0 != 0, "harness: the compiler parked the initial stack");
+    _sp0_keep = _args_sp0;
+    _args_sp0 = 0;
+    return 0;
+}
+
+fn _sp0_on(): i64 {
+    _args_sp0 = _sp0_keep;
+    return 0;
+}
+
 # ⛔ NOT A FAKE: this is this process's own stack. klug_init_sp leans on the compiler's layout
 # (top-level never moves rsp, every fn keeps an rbp frame), so this is what catches a compiler
 # that changes it. The fallback itself would only land on step 3, losing the flags quietly.
 fn test_init_stack_is_the_kernels() {
     klug_stack_args = 0;
-    assert(args_init() > 0, "harness: lib/args.cyr reads /proc/self/cmdline here");
+    _sp0_off();
+    var rc = args_init();
+    _sp0_on();
+    assert(rc > 0, "harness: lib/args.cyr reads /proc/self/cmdline here");
     assert(argc() >= 1, "harness: at least argv[0]");
     var sp = klug_init_sp();
+    assert_eq(sp, _args_sp0, "the frame walk lands where the compiler parked the stack");
     var n = klug_stack_argc(sp);
     assert_eq(n, argc(), "the frame walk lands on the kernel's argc");
     var i = 0;
@@ -1063,12 +1085,14 @@ fn test_args_open_takes_the_stack_first() {
 
 fn test_args_open_needs_no_fd() {
     klug_stack_args = 0;
+    _sp0_off();
     assert(args_init() > 0, "harness: lib/args.cyr reads /proc/self/cmdline here");
     var ac = argc();
     _fds_off();
     var rc = args_init();
     var r = klug_args_open();
     _fds_on();
+    _sp0_on();
     assert_eq(rc, 0 - 24, "harness: args_init really fails, -EMFILE");
     assert_eq(r, 0, "klug still has its command line");
     assert(klug_stack_args != 0, "the command line came off the initial stack");
@@ -1079,10 +1103,12 @@ fn test_args_open_needs_no_fd() {
 
 fn test_args_pick_never_refuses() {
     klug_stack_args = 0;
+    _sp0_off();
     _fds_off();
     var rc = args_init();
     var r = klug_args_pick(0);
     _fds_on();
+    _sp0_on();
     assert_eq(rc, 0 - 24, "harness: args_init really fails, -EMFILE");
     assert_eq(r, 1, "step 3: no stack, no /proc, and it returns to dump the whole log");
     assert_eq(klug_stack_args, 0, "step 3: nothing to read");

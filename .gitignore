@@ -22,7 +22,8 @@
 # iron. Run `stage-tools.sh --build`, or `cyrius build --agnos src/main.cyr build/klug_agnos` here.
 
 # ⚠ `lib/` IS TRACKED ON PURPOSE and must stay that way — it is the VENDORED stdlib snapshot, pinned
-# by `[deps].stdlib` in cyrius.cyml and refreshed with `cyrius lib sync`. It is source, not output.
+# by `[deps].stdlib` in cyrius.cyml and refreshed with `cyrius deps` (`cyrius lib sync` refuses a pin
+# move since the 6.7.24 bump). It is source, not output.
 
 # cyrius dep-resolver lock file — `cyrius deps` writes it by default; nothing here reads it.
 cyrius.lock

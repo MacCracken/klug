@@ -86,7 +86,7 @@ jobs:
         #     warning and the err but not the info, `-e` only the err. Before 0.2.1
         #     the markers sit past the cut, and this row fails.
         #   · ⛔ the 0.3.1 row — klug RUNS with no /proc, and its flags still work.
-        #     lib/args.cyr reads argv only from /proc/self/cmdline, so through 0.3.0
+        #     lib/args.cyr read argv only from /proc/self/cmdline (until cyrius 6.7.21), so through 0.3.0
         #     every flag vanished with no /proc: `klug -e` dumped the whole log,
         #     `klug --help` dumped it too, and both exited 0. With /proc covered in a
         #     private mount namespace klug must read argv off the initial stack and

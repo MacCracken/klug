@@ -370,23 +370,23 @@ fn klug_err_line(s: cstring): i64 {
 # ⛔ klug ALWAYS RUNS. It is what you reach for when the box is already sick, so nothing about
 # its own command line may stop it, and nothing may silently change what it prints. argv needs
 # nothing to read: the kernel builds it on the initial stack, [sp]=argc, [sp+8+i*8]=argv[i], then
-# a NULL, which is where agnos and macOS read it. lib/args.cyr on Linux reads
-# /proc/self/cmdline instead, and that takes a mounted /proc, a free fd and a 2 MB heap. So on
-# Linux, in order:
-#   1. the initial stack: it takes nothing, so it cannot fail on a sick box.
+# a NULL. Since cyrius 6.7.21 lib/args.cyr reads it there on Linux too, but copies it into a fresh
+# mapping, which a box short of address space can refuse. (Before that it read /proc/self/cmdline,
+# which took a mounted /proc, a free fd and a 2 MB heap.) So on Linux, in order:
+#   1. the initial stack, read in place: it takes nothing, so it cannot fail on a sick box.
 #   2. lib/args.cyr: only when the stack did not check out, which a compiler change would do.
 #   3. neither: dump the WHOLE log and say so on stderr. It is a superset of what any filter
 #      would print, so the line an operator came for is in it. NEVER refuse to run.
 # agnos has only lib/args.cyr: its entry parks the stack, so that IS step 1.
 #
 # ⛔ THE STACK COMES FIRST BECAUSE OF THE HEAP. lib/alloc.cyr's alloc_init EXITS when its first
-# mmap fails; it does not return 0. So on a box short of address space args_init killed klug
-# before it read a byte (0.3.1 tried it first, and exited 1 with no log). Through 0.3.0, a failed
+# mmap fails; it does not return 0. args_init called alloc until cyrius 6.7.19, so on a box short
+# of address space it killed klug before it read a byte (0.3.1 tried it first, and exited 1 with
+# no log). It returns -ENOMEM there now, which would still cost the flags. Through 0.3.0, a failed
 # args_init instead lost every flag without a word: `klug -e` dumped the whole log, `klug --help`
 # dumped it too, and both exited 0.
 #
-# ⚠ So nothing on klug's path may call alloc() while it can still get by without one. Step 2
-# still can exit that way, but only after the stack failed too.
+# ⚠ So nothing on klug's path may call alloc(). Since cyrius 6.7.19 step 2 does not either.
 
 # The longest argv and the deepest call chain the stack readers walk, and the widest gap one
 # saved rbp may leave to the next (this runs on every launch, so a wild rbp must not be chased).
@@ -429,7 +429,7 @@ fn klug_argv(n): i64 {
 
 # Did lib/args.cyr lose the command line? `rc` is args_init's result: a negative errno since
 # cyrius 6.7.12. A success with `ac` 0 counts too, because Linux always gives a program at least
-# argv[0], so an empty /proc/self/cmdline is a lost command line, not an empty one.
+# argv[0], so an empty command line is a lost one.
 fn klug_args_lost(rc, ac): i64 {
     if (rc < 0) { return 1; }
     if (ac < 1) { return 1; }
@@ -479,12 +479,13 @@ fn klug_frame_walk(f): i64 {
     return 0;
 }
 
-# The kernel's initial stack, or 0 when it cannot be found. Linux gets no entry park (that is
-# agnos and macOS), but it needs none: cyrius's top-level code runs on the kernel's rsp and never
-# moves it, and the kernel starts a process with rbp = 0, so the frame chain ends at the first
-# fn top-level called. Its saved rbp is that 0, its return address is at rbp+8, and the kernel's
-# rsp is at rbp+16. test_init_stack_is_the_kernels pins this against the real argv, so a compiler
-# that changes the layout goes red at its pin bump; here it only lands on step 2.
+# The kernel's initial stack, or 0 when it cannot be found. Since cyrius 6.7.21 the compiler parks
+# it at entry on Linux too, in the stdlib-private `_args_sp0`; this finds it without that name.
+# cyrius's top-level code runs on the kernel's rsp and never moves it, and the kernel starts a
+# process with rbp = 0, so the frame chain ends at the first fn top-level called. Its saved rbp is
+# that 0, its return address is at rbp+8, and the kernel's rsp is at rbp+16.
+# test_init_stack_is_the_kernels pins this against the real argv, so a compiler that changes the
+# layout goes red at its pin bump; here it only lands on step 2.
 fn klug_init_sp(): i64 {
     var sp = klug_frame_walk(klug_frame());
     return sp;                                          # not a tail call: that pops klug_frame's frame
