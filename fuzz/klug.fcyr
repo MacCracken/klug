@@ -1,0 +1,272 @@
+# klug.fcyr — hostile logs through the lens, the escapes and the drain. Run: cyrius fuzz [--poison]
+#
+# Everything klug parses was put in the kernel log by somebody else. Each round builds a log out of
+# the pieces the parsers look for, cut and joined at random, and checks what klug writes, byte for
+# byte, against a model that answers the same questions another way (_want_line, _want).
+#   · klug_emit, on each of the three sources, under each filter, into a writer that takes a random
+#     part of what it is offered;
+#   · klug_kmsg_drain over the same kind of record, with some newlines missing, some -EPIPE and
+#     -EINTR between them, and a buffer that is sometimes too small for the log.
+# The seed is fixed, so a failure is the same failure every time.
+
+include "lib/syscalls.cyr"
+include "lib/alloc.cyr"
+include "lib/fnptr.cyr"
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/args.cyr"
+include "src/klug.cyr"
+
+var FUZZ_ROUNDS = 20000;
+var _seed = 20261224;
+
+fn _rand(n): i64 {
+    _seed = _seed * 6364136223846793005 + 1442695040888963407;
+    return ((_seed >> 33) & 0x3FFFFFFF) % n;
+}
+
+# ── the log ─────────────────────────────────────────────────────────────────────
+
+enum Pieces { PIECES = 26; }
+
+fn _piece(i): cstring {
+    switch (i) {
+        case 0: return "[E] ";
+        case 1: return "[W] ";
+        case 2: return "[I] ";
+        case 3: return "[E]";
+        case 4: return "[    4.123456] ";
+        case 5: return "[    4.123456]";
+        case 6: return "<3>";
+        case 7: return "<4>";
+        case 8: return "<190>";
+        case 9: return "<12345678899>";
+        case 10: return "<";
+        case 11: return "3,";
+        case 12: return "12,";
+        case 13: return "1234567890,";
+        case 14: return "12345678899,";
+        case 15: return " SUBSYSTEM=x";
+        case 16: return "\x1b]0;";
+        case 17: return "\\x1b";
+        case 18: return "caf\xc3\xa9\t";
+        case 19: return "\x7f\x9b\r";
+        case 20: return " ";
+        case 21: return "x";
+        case 22: return "\xc2\x9b";
+        case 23: return "\xc2";
+        default: return "\n";
+    }
+    return "";
+}
+
+var _log[4096];             # 32 KB: up to 149 records of at most 14 pieces of at most 15 bytes
+var _len = 0;
+
+fn _add(s: cstring): i64 {
+    var n = strlen(s);
+    memcpy(&_log + _len, s, n);
+    _len = _len + n;
+    return 0;
+}
+
+fn _junk(pieces): i64 {
+    while (pieces > 0) {
+        if (_rand(40) == 0) { store8(&_log + _len, 0); _len = _len + 1; }   # a NUL
+        else { _add(_piece(_rand(PIECES))); }
+        pieces = pieces - 1;
+    }
+    return 0;
+}
+
+# ── the model ───────────────────────────────────────────────────────────────────
+
+var _out[32768];            # what klug wrote: 256 KB
+var _out_len = 0;
+var _exp[32768];            # what it should have
+var _exp_len = 0;
+
+fn _starts(p, n, s: cstring): i64 {
+    var l = strlen(s);
+    if (n < l) { return 0; }
+    return memeq(p, s, l);
+}
+
+# The level of a syslog priority written in decimal at `p`, closed by `end`, or -1. Kept modulo 8
+# all along, where klug builds the number and masks it.
+fn _want_pri(p, n, end): i64 {
+    var m = 0;
+    var i = 0;
+    while (i < n && load8(p + i) >= 48 && load8(p + i) <= 57) {
+        m = (m * 10 + load8(p + i) - 48) % 8;
+        i = i + 1;
+    }
+    if (i == 0 || i > 10 || i == n) { return 0 - 1; }
+    if (load8(p + i) != end) { return 0 - 1; }
+    if (m == 4) { return 1; }
+    if (m < 4) { return 2; }
+    return 0;
+}
+
+fn _want_line(p, n, src, prev): i64 {
+    var l = 0 - 1;
+    if (src == KLUG_SRC_KMSG) {
+        if (_starts(p, n, " ") == 1) { return prev; }
+        l = _want_pri(p, n, 44);
+    } elif (src == KLUG_SRC_SYSLOG) {
+        if (_starts(p, n, "<") == 1) { l = _want_pri(p + 1, n - 1, 62); }
+    } else {
+        if (_starts(p, n, "[    4.123456] ") == 1) { p = p + 15; n = n - 15; }
+        if (_starts(p, n, "[E] ") == 1) { return 2; }
+        if (_starts(p, n, "[W] ") == 1) { return 1; }
+    }
+    if (l < 0) { return 0; }
+    return l;
+}
+
+# `prev` and `next` are the bytes around `c` on its line, or 0.
+fn _want_byte(prev, c, next, src): i64 {
+    var esc = 0;
+    if (src != KLUG_SRC_KMSG && c != 10) {
+        if (c < 32 || c == 127) { esc = 1; }
+        if (src == KLUG_SRC_RING && c == 9) { esc = 0; }
+        if (src == KLUG_SRC_RING && c == 0xc2 && next / 32 == 4) { esc = 1; }
+        if (src == KLUG_SRC_RING && prev == 0xc2 && c / 32 == 4) { esc = 1; }
+        if (src == KLUG_SRC_SYSLOG && (c > 127 || c == 92)) { esc = 1; }
+    }
+    if (esc == 0) { store8(&_exp + _exp_len, c); _exp_len = _exp_len + 1; return 0; }
+    memcpy(&_exp + _exp_len, "\\x", 2);
+    store8(&_exp + _exp_len + 2, load8("0123456789abcdef" + c / 16));
+    store8(&_exp + _exp_len + 3, load8("0123456789abcdef" + c % 16));
+    _exp_len = _exp_len + 4;
+    return 0;
+}
+
+fn _want(src, min_level): i64 {
+    _exp_len = 0;
+    var level = 0;
+    var i = 0;
+    while (i < _len) {
+        var end = i;
+        while (end < _len && load8(&_log + end) != 10) { end = end + 1; }
+        if (end < _len) { end = end + 1; }
+        level = _want_line(&_log + i, end - i, src, level);
+        var prev = 0;
+        while (i < end) {
+            var next = 0;
+            if (i + 1 < end) { next = load8(&_log + i + 1); }
+            if (level >= min_level) { _want_byte(prev, load8(&_log + i), next, src); }
+            prev = load8(&_log + i);
+            i = i + 1;
+        }
+    }
+    return 0;
+}
+
+# ── klug's side ─────────────────────────────────────────────────────────────────
+
+fn _writer(p, len): i64 {
+    if (_rand(8) == 0) { return KLUG_EINTR; }
+    var n = 1 + _rand(len);
+    if (_rand(2) == 0) { n = len; }
+    memcpy(&_out + _out_len, p, n);
+    _out_len = _out_len + n;
+    return n;
+}
+
+# The records of _log, one per read: _cut[i].._cut[i + 1], and the last byte of some left out.
+var _cut[152];
+var _cuts = 0;
+var _next = 0;
+var _small = 0;             # a read was offered less than a worst-case record
+
+fn _reader(fd, p, len): i64 {
+    if (fd == 8) { memset(p, 51, len); return KLUG_EAGAIN; }    # the mark: "3333…" that is not to be kept
+    if (len < KLUG_KMSG_REC_MAX) { _small = 1; }
+    var odd = _rand(10);
+    if (odd == 0) { return KLUG_EINTR; }
+    if (odd == 1) { return KLUG_EPIPE; }
+    if (_next == _cuts) { return KLUG_EAGAIN; }
+    var from = load64(&_cut + _next * 8);
+    var n = load64(&_cut + _next * 8 + 8) - from;
+    _next = _next + 1;
+    if (_rand(4) == 0) {                                # cut: its newline is gone
+        if (load8(&_log + from + n - 2) != 10) { n = n - 1; }
+    }
+    memcpy(p, &_log + from, n);
+    return n;
+}
+
+fn _fail(what: cstring, round): i64 {
+    syscall(SYS_WRITE, 1, what, strlen(what));
+    syscall(SYS_WRITE, 1, ", round ", 8);
+    println_int(round);
+    var i = 0;
+    while (i < _out_len && i < _exp_len && load8(&_out + i) == load8(&_exp + i)) { i = i + 1; }
+    syscall(SYS_WRITE, 1, "first difference at byte ", 25);
+    println_int(i);
+    sys_exit_group(1);
+    return 0;
+}
+
+fn _check(what: cstring, round): i64 {
+    if (_out_len != _exp_len) { _fail(what, round); }
+    if (memeq(&_out, &_exp, _exp_len) == 0) { _fail(what, round); }
+    return 0;
+}
+
+fn main(): i64 {
+    var batch: i64[512];
+    KLUG_KMSG_REC_MAX = 512;                            # so that 1 KB holds a few records and no more
+    KLUG_KMSG_WAITS = 1;
+    KLUG_KMSG_DOUBTS = 0;                               # or every round waits 10 ms at the log's end
+    var bytes = 0;
+    # klug's notes on stderr are right here and beside the point.
+    var quiet = sys_open("/dev/null", 1, 0);
+    var keep = sys_dup(2);
+    sys_dup2(quiet, 2);
+    var i = 0;
+    while (i < FUZZ_ROUNDS) {
+        var src = i % 3;
+        var min_level = _rand(3);
+        _len = 0; _out_len = 0;
+        _junk(_rand(200));
+        _want(src, min_level);
+        if (klug_emit(min_level, &_log, _len, src, &_writer, KLUG_WR_LINUX) != 0) { _fail("emit: exit code", i); }
+        _check("emit: not what the model writes", i);
+        bytes = bytes + _len;
+
+        _len = 0; _out_len = 0; _next = 0; _cuts = _rand(150);     # klug asks the mark every 64
+        var k = 0;
+        while (k < _cuts) {
+            store64(&_cut + k * 8, _len);
+            _add(_piece(11 + _rand(3)));                # a header; then anything, over several lines
+            _junk(_rand(12));
+            _add("\n");
+            if (_rand(3) == 0) { _add(" SUBSYSTEM=x\n"); }
+            k = k + 1;
+        }
+        store64(&_cut + k * 8, _len);
+        _want(KLUG_SRC_KMSG, min_level);
+        var room = 1024;
+        if (_rand(2) == 0) { room = 4096; }
+        var want_rc = 0;
+        if (_cuts == 0) { want_rc = 0 - 1; }
+        var rc = klug_kmsg_drain(&_reader, 7, 8, &batch, room, min_level, &_writer, KLUG_WR_LINUX);
+        if (rc != want_rc) { _fail("drain: exit code", i); }
+        _check("drain: not what the model writes", i);
+        if (_small != 0) { _fail("drain: a read was offered less than a record", i); }
+        bytes = bytes + _len;
+        i = i + 1;
+    }
+    sys_dup2(keep, 2);
+    print_num(FUZZ_ROUNDS);
+    syscall(SYS_WRITE, 1, " rounds, ", 9);
+    print_num(bytes);
+    println(" bytes of log, all as the model has them");
+    return 0;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

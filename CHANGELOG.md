@@ -7,6 +7,124 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-24 (P(-1) hardening pass)
+
+A full audit of klug, with its repairs. klug could still lose the log, or the newest part of it, on a box that had one;
+a program could hide a kernel error from `klug -e`, or drive the terminal of whoever read the dump. Tests
+**351 → 567**, plus a fuzz harness, a benchmark, and the agnos binary itself, which CI now runs. The binaries are
+`build/klug` 94,064 → 98,488 B · `build/klug_agnos` 105,984 → 105,768 B. The toolchain is unchanged (cyrius 6.7.24).
+The findings, one by one, are in [`docs/audit/2026-12-24-audit.md`](docs/audit/2026-12-24-audit.md).
+
+### Security
+
+- ⛔ **A local user could hide the next kernel error from `klug -e`** (Linux). The kernel cuts a `/dev/kmsg` record at 2,048
+  bytes, and its newline can go with the rest: 510 bytes of non-ASCII text and one byte of ASCII after them are enough.
+  klug then read the next record as the tail of that one. The drain puts the newline back.
+- ⛔ **Control characters in the log reached the terminal** (the `syslog(2)` fallback, and agnos). Any user puts some there
+  by crashing under a name of their choice, and on agnos everything a program prints on the console lands in the ring. Four
+  bytes, `ESC ] 0 ;`, hide every line after them. They now come out as `\xNN`: on Linux by `/dev/kmsg`'s own rule, on agnos
+  for control characters other than newline and tab, U+0080 to U+009F included. Other UTF-8 comes through.
+  - ⚠ **So a dump of the agnos ring is no longer a byte-for-byte copy when the ring holds control characters.** Without
+    any, it is.
+
+### Fixed
+
+- **`/dev/kmsg` that opens but is not the log.** Containers bind `/dev/null` over it, and klug printed nothing and exited 0.
+  A directory there, or a failing first read, was exit 1. All of them now fall back on `syslog(2)`.
+- **`klug | less` lost the newest records.** klug wrote while it read, so a pager on its first screen stopped the reading
+  too, and the kernel overwrote what klug had not reached. It now reads up to 2 MB ahead. A log whose text is longer than
+  that can still lose records behind a pager that waits, and klug says so.
+  - ⚠ The price is memory: klug takes up to 2.5 MB where it took 0.5. In a memory cgroup with less than that left the
+    kernel kills it. A box that refuses the memory outright still gets a klug that makes do with its 64 KB buffer.
+- **A log that grows as fast as klug reads it never ended.** klug's own output fed back into the log is enough. A second
+  descriptor marks where the log ended when klug started. klug reads 65,536 records past that, gives the log 8 more
+  chances to go quiet, and then stops and says so.
+- **A flooded box could get an empty dump, or one without its newest error, exit 0.** `/dev/kmsg` says "end of log" at a
+  record that is still being written, with finished ones behind it. With four programs flooding a 128 KB ring, 14 of 60
+  dumps were empty; `dmesg` does it too. klug asks again when it has read nothing yet or has not reached the end it
+  marked, and ten times more in all, 1 ms apart, when it cannot tell.
+  - ⚠ So a dump from `/dev/kmsg` takes about 10 ms longer. Beside a flood it can take a few tenths of a second more,
+    because klug no longer stops at the first false end.
+- **The note about a GAP came up without one**, when the kernel had overwritten the oldest record between the open and the
+  first read. The dump has no hole then, and klug says nothing.
+- **A non-blocking stdout cut the dump at 64 KB, exit 1.** node and ssh leave a shared terminal or pipe that way. klug waits
+  for room, and so do its notes on stderr, for a second at most. ⚠ This reverses 0.2.0's "`-EAGAIN` is fatal".
+- **The `syslog(2)` fallback**
+  - lost the whole boot log, in silence, to about a dozen records of 900 newlines. It asks for 36 times the ring now, where
+    it asked for twice, and says so when it gets less;
+  - gave no log at all under `log_buf_len=1G`, because the length did not fit a C `int`;
+  - wrote its notes before the dump, so a stderr whose reader had gone killed klug and an unread one held it, log in hand. The dump goes
+    first unless stderr can take the notes at once;
+  - did not say that `dmesg --clear` hides older records from it;
+  - did not exist on aarch64, where `syslog(2)` has another number.
+- **`klug --help` exited 0 when its text could not be written.**
+- **The initial stack is read where the compiler parked it** (`_args_sp0`), and no longer by walking up from `rbp`. A loader
+  that enters klug with `rbp` set made the walk read another program's argv, or crash. ⚠ This reverses 0.3.3's choice to
+  find it without that stdlib-private name: if the name ever changes, klug stops compiling, where the walk went wrong at
+  run time.
+- **`-w`/`-e` on agnos**
+  - took a program's `[E]xit  [W]rite` menu for an error. The tag is the kernel's four bytes, `[E] `, with the space;
+  - left out the "no tagged line, so this filter means nothing" note as soon as a program printed `[I] ready`. Once a line
+    has shown the kernel's uptime field, only tags behind that field count.
+- **Advice that did not work.** `--help` and the README said to type `run /bin/klug > /f.txt` on agnos, which agnsh refuses.
+  It is `klug > /f.txt`. They also said a console dump eats the boot log. It puts the log into the log again, which costs
+  boot lines only when the escapes above make the copy longer than the ring.
+
+### Added
+
+- `fuzz/klug.fcyr`: 20,000 rounds of hostile logs (67 MB) through the lens, the escapes and the drain, checked byte for
+  byte against a model written another way.
+- `benches/klug.bcyr`: what a dump of a full 64 KB log costs, per source and filter.
+- `tests/agnosrun.cyr`: runs `klug_agnos` on Linux, with the four agnos syscalls it makes answered through `ptrace`.
+- `tests/nosyslog.cyr`: runs a program that dies if it calls `syslog(2)`, as a systemd service with a syscall filter does.
+
+### Changed
+
+- One reader for a line's tag (`klug_tag_level`) where there were three, one line loop where the last line had its own copy,
+  and one write path for the dump, `--help` and stderr.
+- **CI** formats, lints and fuzzes, runs the agnos binary, and its root Smoke step covers the repairs above that a runner
+  can show. 0.3.3 fails it.
+- `.gitignore` covers `/klug`, which a bare `cyrius build` leaves in the root.
+- **The release workflow** can write only from the job that publishes, pins its third-party action to a commit, and
+  publishes `SHA256SUMS`. A failed download of the installer now fails its step.
+
+### Performance
+
+A dump of a full 64 KB log into a writer that does nothing (`benches/klug.bcyr`), fastest of 71 runs of each version, taken
+in turn on a machine that other work kept busy (load 31 to 38 on 16 CPUs):
+
+| | 0.3.3 | 0.3.4 | |
+|---|---:|---:|---|
+| agnos ring, whole | 0.4 µs | 312 µs | every byte is now looked at for control characters; it was one `write` |
+| agnos ring, `-w` | 103 µs | 129 µs | +25%, the same |
+| agnos ring, `-e` | 108 µs | 94 µs | −13% |
+| `/dev/kmsg`, `-w` | 124 µs | 89 µs | −28% |
+| `/dev/kmsg`, `-e` | 122 µs | 88 µs | −28% |
+| `syslog(2)`, `-w` | 120 µs | 120 µs | |
+
+A whole run on Linux takes about 15 ms where it took 3, on a quiet box with a 128 KB ring: the 10 ms above, and the timer's
+rounding.
+
+### Verified
+
+- `cyrius test` 567 passed, 0 failed, also with poisoned stack memory and with up to seven descriptors inherited;
+  `cyrius fuzz` 20,000 rounds, also with `--poison`; `fmt`, `lint` and `vet` clean; `doc --check` nothing undocumented in
+  `src/`; `deps --verify` 27 of 27. `cyrius audit` still exits 1 for its docs stage alone, which counts the test functions.
+- Both binaries reproduce byte for byte from a clean copy of the tree.
+- **Host**, as root on a real 7.3.9 kernel in a VM: CI's Smoke step passes in two images, one of them Ubuntu 26.04 set up as a
+  GitHub runner is, at rings of 256 KB, 1 MB and 2 MB. 0.3.3 fails it. So does each of five bugs planted in what only
+  this step can see.
+- **What the repairs are for**, on the same kernel: a pager that pauses while 90,000 records come in (all 130,415 dumped);
+  floods, klug's own output fed back, sockets of each kind, `syslog(2)` forbidden, `/dev/null` for `/dev/kmsg`.
+- **agnos** 1.58.2, booted in QEMU: four dumps of the ring, as many of 0.3.3 beside them, exactly what a model of the escapes
+  makes of those; `-w`, `-e`, pipes, `--help` and a bad flag. CI's agnos Smoke step passes too.
+- **aarch64** under `qemu-aarch64`: the same bytes as x86_64, whole and filtered, from `/dev/kmsg` in every run and from
+  `syslog(2)` in every run where the emulator let the big read through. It refuses about four in ten of those, by a bug of
+  its own (see the audit), and klug then dumps the newest 64 KB and says so.
+- The repairs were reviewed three times by readers who had not written them, and the last change and these documents once
+  more. What they found is in the audit.
+- **Not run:** agnos on real hardware, aarch64 hardware, other kernel versions, and the two workflows on GitHub itself.
+
 ## [0.3.3] - 2026-12-24 (cyrius 6.7.24)
 
 Toolchain **6.7.18 → 6.7.24** with a vendored-`lib/` re-sync. klug's own code did not change: `src/` differs only in

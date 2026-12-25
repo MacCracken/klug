@@ -1,0 +1,38 @@
+# nosyslog — run a program with syslog(2) forbidden: a call to it ends the program (SIGSYS).
+#
+#   nosyslog BIN [args]
+#
+# That is what systemd's SystemCallFilter= does to a service by default. /dev/kmsg still works under
+# it, so klug has to give the whole log without ever asking syslog(2) anything. x86_64 Linux only.
+
+include "lib/syscalls.cyr"
+include "lib/args.cyr"
+
+# struct sock_filter { u16 code; u8 jt, jf; u32 k; }, one per u64.
+var filter[4];
+var prog[2];                # struct sock_fprog { u16 len; struct sock_filter *filter; }
+var args[17];
+var none[1];
+
+fn main(): i64 {
+    args_init();
+    if (argc() < 2 || argc() > 17) { return 90; }
+    store64(&filter, 0x20);                             # load the syscall's number
+    store64(&filter + 8, 0x15 | (1 << 24) | (103 << 32));       # is it syslog(2)? if not, skip one
+    store64(&filter + 16, 0x06 | (0x80000000 << 32));   # SECCOMP_RET_KILL_PROCESS
+    store64(&filter + 24, 0x06 | (0x7FFF0000 << 32));   # SECCOMP_RET_ALLOW
+    store64(&prog, 4);
+    store64(&prog + 8, &filter);
+    if (sys_prctl(38, 1, 0, 0, 0) != 0) { return 91; }  # PR_SET_NO_NEW_PRIVS
+    if (sys_seccomp(1, 0, &prog) != 0) { return 92; }   # SECCOMP_SET_MODE_FILTER
+    var i = 1;
+    while (i < argc()) {
+        store64(&args + (i - 1) * 8, argv(i));
+        i = i + 1;
+    }
+    sys_execve(argv(1), &args, &none);
+    return 93;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

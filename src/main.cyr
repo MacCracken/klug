@@ -12,8 +12,8 @@ include "src/klug.cyr"
 
 # 64 KB read buffer matching the kernel ring. A module-global `var X[N]`
 # allocates N×u64, so var[KLUG_RING_WORDS] (8192) = 65536 bytes = KLUG_RING_BYTES (matches the kernel ring).
-# On agnos it holds the whole ring; on the Linux dev host it is the /dev/kmsg batch
-# buffer, emitted and reused until the log is drained (klug_kmsg_drain).
+# On agnos it holds the whole ring. On the Linux dev host it is what klug falls back on when the box
+# will not give it room to read ahead, emitted and reused until the log is drained.
 var klug_buf[KLUG_RING_WORDS];
 
 # Entry: parse the severity flag(s), then dump. Exit 0 = dumped (a filter that matched
@@ -29,15 +29,14 @@ fn main(): i64 {
     while (i < ac) {
         var a = klug_argv(i);
         var known = 0;
-        if (streq(a, "-h") == 1)     { return klug_usage(); }
-        if (streq(a, "--help") == 1) { return klug_usage(); }
+        if (streq(a, "-h") == 1)     { return klug_usage(&klug_stdout_write, KLUG_WR_NATIVE); }
+        if (streq(a, "--help") == 1) { return klug_usage(&klug_stdout_write, KLUG_WR_NATIVE); }
         if (streq(a, "-e") == 1)     { min_level = KLUG_LVL_ERR;  known = 1; }
         if (streq(a, "--err") == 1)  { min_level = KLUG_LVL_ERR;  known = 1; }
         if (streq(a, "-w") == 1)     { min_level = KLUG_LVL_WARN; known = 1; }
         if (streq(a, "--warn") == 1) { min_level = KLUG_LVL_WARN; known = 1; }
         # Reject rather than ignore. A mistyped filter used to fall through to the
-        # UNFILTERED dump — which on agnos is the console dump that eats the ring
-        # (see klug_usage). Failing loudly is the safe default for a tool you reach
+        # UNFILTERED dump. Failing loudly is the safe default for a tool you reach
         # for when the box is already sick. Exit 2 = usage error, distinct from the
         # exit 1 that means "read or write failed".
         if (known == 0) {

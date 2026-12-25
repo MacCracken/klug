@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_call:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -34,8 +37,10 @@ jobs:
           # release SHA-256. Matches patra + abaco.
           CYRIUS_VERSION="$(grep '^cyrius = ' cyrius.cyml | head -1 | sed 's/cyrius = "\(.*\)"/\1/')"
           echo "Installing Cyrius $CYRIUS_VERSION"
-          curl -sSf https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh | \
-            CYRIUS_VERSION="$CYRIUS_VERSION" sh
+          # Fetched, then run: piped into sh, a failed download is an empty script that exits 0.
+          curl -sSf -o "$RUNNER_TEMP/install.sh" \
+            https://raw.githubusercontent.com/MacCracken/cyrius/main/scripts/install.sh
+          CYRIUS_VERSION="$CYRIUS_VERSION" sh "$RUNNER_TEMP/install.sh"
           echo "$HOME/.cyrius/bin" >> "$GITHUB_PATH"
 
       - name: Build
@@ -48,17 +53,82 @@ jobs:
           cyrius build src/main.cyr build/klug
           cyrius build --agnos src/main.cyr build/klug_agnos
 
+      - name: Format and lint
+        run: |
+          all='src/main.cyr src/klug.cyr tests/agnosrun.cyr tests/nosyslog.cyr tests/klug.tcyr fuzz/klug.fcyr benches/klug.bcyr'
+          cyrius fmt --check $all
+          for f in $all; do
+            cyrius lint "$f" | tee lint.txt
+            grep -q '^0 warnings' lint.txt
+          done
+
       - name: Test
         # Explicit .tcyr path (matches patra + the other AGNOS-tic tools).
         # `cyrius test tests` would also work — the directory form walks .tcyr
         # recursively, and it replaces the `cyrius tests` verb (deprecated at
         # 6.7.6, removed at 6.7.12) — but naming the file keeps the gate pinned
         # to the one suite this repo has.
-        run: cyrius test tests/klug.tcyr
+        run: |
+          cyrius test tests/klug.tcyr
+          cyrius fuzz fuzz
+
+      - name: Smoke (execute the agnos binary)
+        # klug is agnos-first, and through 0.3.3 nothing here ran the binary agnos gets: the suite
+        # is the host build, so an agnos arm that read the wrong lens was green. tests/agnosrun.cyr
+        # runs it under ptrace and answers its syscalls as agnos does.
+        run: |
+          set -eu
+          cyrius build tests/agnosrun.cyr "$RUNNER_TEMP/agnosrun"
+          run() { mode=$1; shift; "$RUNNER_TEMP/agnosrun" "$mode" ring.txt build/klug_agnos "$@"; }
+          # Over two pipes' worth of plain lines, then the ones that matter.
+          awk 'BEGIN { for (i = 0; i < 400; i++) printf "[  %3d.000000] boot line %d\n", i, i }' > ring.txt
+          printf '[  400.000000] [E] disk error\n[  401.000000] [W] low memory\n' >> ring.txt
+          printf '[E]xit is a menu\n[  402.000000] [I] up\n' >> ring.txt
+          for mode in full short; do
+            run $mode > ag_full.txt 2> ag_full.err
+            cmp ring.txt ag_full.txt
+            test ! -s ag_full.err
+            run $mode -w > ag_warn.txt
+            printf '[  400.000000] [E] disk error\n[  401.000000] [W] low memory\n' | cmp - ag_warn.txt
+            run $mode -e > ag_errs.txt
+            printf '[  400.000000] [E] disk error\n' | cmp - ag_errs.txt
+          done
+          for mode in werr kerr; do
+            rc=0; run $mode > ag_out.txt 2> ag_err.txt || rc=$?
+            test "$rc" = 1
+            test ! -s ag_out.txt
+            test -s ag_err.txt
+          done
+          rc=0; run full -e --bogus > ag_out.txt 2> ag_err.txt || rc=$?
+          test "$rc" = 2
+          test ! -s ag_out.txt
+          run full --help > ag_help.txt
+          grep -q '^      klug > /f.txt$' ag_help.txt
+          : > ring.txt
+          run full -w > ag_out.txt 2> ag_err.txt
+          test ! -s ag_out.txt
+          test ! -s ag_err.txt
+          # More log than the 64 KB ring holds: all the ring has comes out, and nothing less.
+          awk 'BEGIN { for (i = 0; i < 2400; i++) printf "[ %4d.000000] boot line %d\n", i, i }' > ring.txt
+          for mode in full short; do
+            run $mode > ag_full.txt
+            tail -c 65536 ring.txt | cmp - ag_full.txt
+          done
+          # What a program left on the console must not drive the terminal that shows the dump.
+          printf '[    1.000000] boot\ncaf\303\251\t\033]0;x\n[    2.000000] after\n' > ring.txt
+          run full > ag_full.txt
+          printf '[    1.000000] boot\ncaf\303\251\t\\x1b]0;x\n[    2.000000] after\n' | cmp - ag_full.txt
+          # No kernel tag in the log: a filter has to say that it means nothing.
+          run full -e > ag_errs.txt 2> ag_err.txt
+          test ! -s ag_errs.txt
+          grep -q 'there is nothing to filter by' ag_err.txt
+
+      - name: Build the syslog(2) trap
+        run: cyrius build tests/nosyslog.cyr "$RUNNER_TEMP/nosyslog"
 
       - name: Smoke (execute the host binary)
         # `cyrius test` runs the lenses, the write loop and the emit path in-process.
-        # This step is the only place the BINARY runs, and the only place the
+        # This step is the only place the HOST binary runs, and the only place the
         # /dev/kmsg READ runs at all. The contract:
         #   · --help: exit 0, usage on stdout.
         #   · an unknown option: exit 2, prose on stderr and NOTHING on stdout —
@@ -67,7 +137,7 @@ jobs:
         #   · unprivileged: either the dump (exit 0) or the "kernel log
         #     unavailable" note (exit 1). Which one depends on the runner's
         #     kernel.dmesg_restrict, so both are accepted — but exit 1 must come
-        #     with an EMPTY stdout.
+        #     with an EMPTY stdout, and exit 0 with a dump.
         #   · as root (GitHub-hosted runners have passwordless sudo): a non-empty
         #     dump; every record `-w` emits carries syslog level <= 4 and every
         #     record `-e` emits level <= 3 (PRI is the field before the first
@@ -99,6 +169,16 @@ jobs:
         #     too the dump must come from syslog(2), be over 64 KB (klug's own buffer)
         #     and filter correctly. `sudo ... ulimit -n 3` reaches the same arm with
         #     /dev still there, because /dev/kmsg cannot be opened either.
+        #   · ⛔ the 0.3.4 rows. A /dev/kmsg that opens and is not the log (containers bind /dev/null
+        #     over it) was an empty dump and exit 0. A record the kernel cuts at its size limit
+        #     loses its newline, and took the next error with it out of `-e`. syslog(2) hands out
+        #     raw control bytes, which reached the terminal. And there, a stderr nobody reads
+        #     killed klug before it had written the log it was holding. And with `klug | less` the
+        #     newest records were overwritten while klug waited for the pager. tests/nosyslog.cyr
+        #     kills whoever calls syslog(2), as a systemd service's filter does: with a /dev/kmsg to
+        #     read, klug must not have to ask it anything.
+        #   · ⚠ GitHub starts a step with SIGPIPE ignored, and that is inherited through sudo. A row
+        #     about a reader that has gone needs `env --default-signal=PIPE`, or it cannot fail.
         run: |
           set -eu
           ./build/klug --help > help.txt
@@ -107,19 +187,35 @@ jobs:
           test "$rc" = 2
           test ! -s out.txt
           test -s err.txt
+          rc=0; ./build/klug -e --bogus > out.txt 2> err.txt || rc=$?
+          test "$rc" = 2
+          test ! -s out.txt
+          ./build/klug -h > h.txt
+          cmp help.txt h.txt
+          rc=0; ./build/klug --help > /dev/full 2> err.txt || rc=$?
+          test "$rc" = 1
+          test -s err.txt
           rc=0; ./build/klug > unpriv.txt 2> unpriv.err || rc=$?
           if [ "$rc" = 1 ]; then
             test ! -s unpriv.txt
             grep -q 'kernel log unavailable' unpriv.err
           else
             test "$rc" = 0
+            test -s unpriv.txt
           fi
           pad='................................................................................................................................................'
           sudo sh -c 'i=0; while [ $i -lt 600 ]; do echo "<14>klug-ci filler $i $1" > /dev/kmsg || exit 1; i=$((i+1)); done' sh "$pad" \
             || { echo "::error::cannot write /dev/kmsg on this runner (printk.devkmsg=off?)"; exit 1; }
           sudo sh -c 'echo "<14>klug-ci marker info" > /dev/kmsg && echo "<12>klug-ci marker warning" > /dev/kmsg && echo "<11>klug-ci marker err" > /dev/kmsg'
-          sudo ./build/klug > full.txt
+          sudo ./build/klug > full.txt 2> full.err
           test -s full.txt
+          if grep -qE 'GAP|INCOMPLETE|syslog' full.err; then cat full.err; exit 1; fi
+          sed -n 's/^.*;klug-ci filler \([0-9]*\) .*$/\1/p' full.txt > filler.txt
+          awk '$1 != NR - 1 { bad = 1 } END { exit (bad || NR != 600) + 0 }' filler.txt   # each once, in order
+          # The dump starts at the oldest record there is. The ring may lose that one in between, so what
+          # dd finds after klug can only have a higher number. dd itself can come too late for its record.
+          for n in 1 2 3; do sudo dd if=/dev/kmsg bs=8192 count=1 iflag=nonblock 2> /dev/null > first.txt || true; test ! -s first.txt || break; done
+          test "$(head -n 1 full.txt | cut -d, -f2)" -le "$(head -n 1 first.txt | cut -d, -f2)"
           sudo ./build/klug -w > warn.txt
           sudo ./build/klug -e > errs.txt
           awk -F, '/^ / { next } { if (($1 % 8) > 4) { print "not a warning: " $0; bad = 1 } } END { exit bad + 0 }' warn.txt
@@ -135,6 +231,14 @@ jobs:
           if grep -q ';klug-ci marker info$' warn.txt; then echo "-w leaked the info marker"; exit 1; fi
           grep -q ';klug-ci marker err$' errs.txt
           if grep -q ';klug-ci marker warning$' errs.txt; then echo "-e leaked the warning marker"; exit 1; fi
+          sudo ./build/klug --warn > l_warn.txt
+          grep -q ';klug-ci marker warning$' l_warn.txt
+          if grep -q ';klug-ci marker info$' l_warn.txt; then echo "--warn leaked the info marker"; exit 1; fi
+          sudo ./build/klug -w --err > l_errs.txt
+          grep -q ';klug-ci marker err$' l_errs.txt
+          if grep -q ';klug-ci marker warning$' l_errs.txt; then echo "the last flag did not win"; exit 1; fi
+          sudo sh -c 'exec ./build/klug -e <&-' > in_errs.txt         # no stdin: /dev/kmsg opens as fd 0
+          grep -q ';klug-ci marker err$' in_errs.txt
           (ulimit -n 3; ./build/klug --help) > nofd.txt
           cmp help.txt nofd.txt
           mkdir -p noproc
@@ -179,4 +283,60 @@ jobs:
           awk -F'[<>]' '{ if (($2 % 8) > 3) { print "not an error: " $0; bad = 1 } } END { exit bad + 0 }' sl_errs.txt
           sudo sh -c 'ulimit -n 3; exec ./build/klug -e' > sl_nofd.txt
           grep -q '^<11>.*klug-ci marker err$' sl_nofd.txt
+          sudo unshare -m sh -eu -c '
+            mount --bind /dev/null /dev/kmsg
+            ./build/klug > nl_full.txt 2> nl_full.err
+          '
+          test "$(wc -c < nl_full.txt)" -gt 65536
+          grep -q '^<11>.*klug-ci marker err$' nl_full.txt
+          grep -q 'syslog(2)' nl_full.err
+          # 240 two-byte characters escape to 1,920, so the kernel cuts this record among the a's.
+          awk 'BEGIN { printf "<14>klug-ci cut "; for (i = 0; i < 240; i++) printf "\320\277"; for (i = 0; i < 300; i++) printf "a"; print "" }' > cut.txt
+          sudo sh -c 'cat cut.txt > /dev/kmsg; echo "<11>klug-ci after the cut" > /dev/kmsg'
+          sudo ./build/klug -e > cut_errs.txt
+          grep -q '^11,.*;klug-ci after the cut$' cut_errs.txt
+          sudo sh -c 'printf "<11>klug-ci \033]0;x \033[2J end\n" > /dev/kmsg'
+          sudo sh -c 'ulimit -n 3; exec ./build/klug' > esc.txt
+          grep -q '^<11>.*klug-ci \\x1b\]0;x \\x1b\[2J end$' esc.txt
+          test "$(LC_ALL=C tr -d '\n -~' < esc.txt | wc -c)" = 0
+          { (sleep 1; exec sudo env --default-signal=PIPE sh -c 'ulimit -n 3; exec ./build/klug') 2>&1 >&4 | true; } 4> deaderr.txt
+          test "$(wc -c < deaderr.txt)" -gt 65536
+          sudo env --default-signal=PIPE sh -c 'ulimit -n 3; exec ./build/klug' 2> head.err | head -n 1 > head.txt
+          test -s head.txt
+          grep -q 'syslog(2)' head.err
+          # Into a pipe nobody reads yet, klug waits in its first write (syscall 1, fd 1). By then it has
+          # to have read the whole log, or 2 MB of it, because a busy kernel overwrites the rest: so
+          # what is logged now is not in the dump. It also holds /dev/kmsg twice, once to read and once
+          # to know where the log ended, or a log that keeps growing never ends. And all of that
+          # without syslog(2).
+          sudo sh -c '
+            { "$1" ./build/klug &
+              i=0; until grep -q "^1 0x1 " /proc/$!/syscall; do i=$((i + 1)); test $i -lt 100 || break; sleep 0.1; done
+              echo "<14>klug-ci logged late" > /dev/kmsg
+              { ls -l /proc/$!/fd; echo end; } >&3
+              wait
+            } 3> held.txt' sh "$RUNNER_TEMP/nosyslog" \
+            | { until grep -qs '^end$' held.txt; do sleep 0.1; done; cat > held_out.txt; }
+          test "$(grep -c ' /dev/kmsg$' held.txt)" = 2
+          test "$(wc -c < held_out.txt)" -gt 65536
+          grep -q ';klug-ci marker err$' held_out.txt
+          sudo ./build/klug > late.txt
+          grep -q ';klug-ci logged late$' late.txt
+          if grep -q ';klug-ci logged late$' held_out.txt; then test "$(wc -c < held_out.txt)" -gt 2088960; fi
+          # In the least memory klug starts in there is none to read ahead, so it streams, and says nothing.
+          v=200
+          { until sh -c "ulimit -v $v; exec ./build/klug --help" > /dev/null 2>&1; do v=$((v + 20)); test $v -lt 4000; done; } 2> /dev/null
+          sudo sh -c "ulimit -v $v; exec ./build/klug" > least.txt 2> least.err
+          test "$(wc -c < least.txt)" -gt 65536
+          grep -q ';klug-ci marker err$' least.txt
+          test ! -s least.err
+          # With 2 MB more, klug takes them for /dev/kmsg. When that is not the log, it has to give them
+          # back before it asks for room for syslog(2)'s, or the log's oldest part does not fit.
+          sudo unshare -m sh -eu -c '
+            mount --bind /dev/null /dev/kmsg
+            ulimit -v "$1"
+            exec ./build/klug
+          ' sh $((v + 2100)) > back.txt 2> /dev/null
+          grep -q 'klug-ci filler 0 ' back.txt
+          grep -q '^<11>.*klug-ci marker err$' back.txt
           echo "smoke: full=$(wc -l < full.txt) lines / $(wc -c < full.txt) B, -w=$(wc -l < warn.txt), -e=$(wc -l < errs.txt)"

@@ -1,0 +1,152 @@
+# agnosrun — run build/klug_agnos on x86_64 Linux, so that CI executes the binary agnos gets.
+#
+#   agnosrun MODE RINGFILE BIN [args]
+#
+# BIN runs under PTRACE_SYSEMU: the kernel stops it at every syscall and does not perform it. This
+# answers the four klug makes, by agnos's numbers and contract (kernel/core/syscall.cyr, agnos
+# 1.58.2): exit#0, write#1, klug#36, sched_yield#44. Its fd 1 and fd 2 come out of this program's,
+# and so does its exit code. Codes from 89 up are the harness's own: a syscall klug should not make,
+# a pointer that is not its memory, a crash.
+#
+# MODE is how fd 1 behaves:
+#   full    a write takes everything (a console, a file, a pipe since 1.57.9)
+#   short   it takes 4080 bytes at most, and every third call nothing (a pipe before 1.57.9)
+#   werr    it answers -1
+# or `kerr`, where klug#36 answers -1.
+
+include "lib/syscalls.cyr"
+include "lib/string.cyr"
+include "lib/args.cyr"
+
+enum AgnosNr { AGNOS_EXIT = 0; AGNOS_WRITE = 1; AGNOS_KLUG = 36; AGNOS_YIELD = 44; }
+
+# ptrace(2) and its requests.
+enum Trace { TRACE_ME = 0; TRACE_GETREGS = 12; TRACE_SETREGS = 13; TRACE_SYSEMU = 31; }
+var _SYS_PTRACE = 101;
+
+# struct user_regs_struct, in u64s: the registers a syscall reads or an agnos kernel may trash.
+enum Reg { R_R11 = 6; R_R10 = 7; R_R9 = 8; R_R8 = 9; R_AX = 10; R_CX = 11; R_DX = 12; R_SI = 13; R_DI = 14; R_NR = 15; }
+var regs[27];
+
+var ring[16384];            # 128 KB
+var ring_len = 0;
+var bytes[16384];           # one write's worth
+var iov[4];
+
+fn reg(i): i64 {
+    return load64(&regs + i * 8);
+}
+
+fn set_reg(i, v): i64 {
+    store64(&regs + i * 8, v);
+    return 0;
+}
+
+fn say(s: cstring): i64 {
+    syscall(SYS_WRITE, 2, "agnosrun: ", 10);
+    syscall(SYS_WRITE, 2, s, strlen(s));
+    syscall(SYS_WRITE, 2, "\n", 1);
+    return 0;
+}
+
+# Copy `n` bytes between `ours` and `theirs`, an address in `pid`. Returns 1 when all of them moved.
+fn copy(nr, pid, ours, theirs, n): i64 {
+    if (n == 0) { return 1; }
+    store64(&iov, ours);
+    store64(&iov + 8, n);
+    store64(&iov + 16, theirs);
+    store64(&iov + 24, n);
+    if (syscall(nr, pid, &iov, 1, &iov + 16, 1, 0) == n) { return 1; }
+    return 0;
+}
+
+# klug#36: the newest `len` bytes of the ring.
+fn answer_klug(pid, buf, len): i64 {
+    var n = ring_len;
+    if (n > len) { n = len; }
+    if (copy(SYS_PROCESS_VM_WRITEV, pid, &ring + ring_len - n, buf, n) == 0) { return 0 - 1; }
+    return n;
+}
+
+fn run(mode, pid): i64 {
+    var status = 0;
+    var writes = 0;
+    var full = 0;                                       # the last write was answered 0
+    while (1 == 1) {
+        if (syscall(_SYS_PTRACE, TRACE_SYSEMU, pid, 0, 0) < 0) { say("ptrace failed"); return 90; }
+        sys_waitpid(pid, &status, 0);
+        if ((status & 255) != 127) { say("klug died"); return 91; }
+        if ((status >> 8 & 255) != 5) { say("klug crashed"); return 92; }    # not SIGTRAP
+        syscall(_SYS_PTRACE, TRACE_GETREGS, pid, 0, &regs);
+        var nr = reg(R_NR);
+        var r = 0 - 1;
+        if (full == 1 && nr == AGNOS_WRITE) { say("a full pipe tried again without a yield"); return 89; }
+        full = 0;
+        if (nr == AGNOS_EXIT) { return reg(R_DI) & 255; }
+        elif (nr == AGNOS_KLUG) {
+            if (streq(mode, "kerr") == 0) { r = answer_klug(pid, reg(R_DI), reg(R_SI)); }
+        } elif (nr == AGNOS_WRITE) {
+            var fd = reg(R_DI);
+            r = reg(R_DX);
+            if (r > 131072) { say("a write longer than 128 KB"); return 93; }
+            if (reg(R_R10) != 0) { say("a write with a4 set: agnos would not wait for room"); return 94; }
+            if (fd == 1) {
+                writes = writes + 1;
+                if (streq(mode, "werr") == 1) { r = 0 - 1; }
+                if (streq(mode, "short") == 1) {
+                    if (r > 4080) { r = 4080; }
+                    if (writes % 3 == 0) { r = 0; full = 1; }
+                }
+            }
+            if (r > 0) {
+                var ok = copy(SYS_PROCESS_VM_READV, pid, &bytes, reg(R_SI), r);
+                if (ok == 0) { say("a write from bad memory"); return 95; }
+                if (syscall(SYS_WRITE, fd, &bytes, r) != r) { say("could not pass a write on"); return 96; }
+            }
+        } elif (nr == AGNOS_YIELD) { r = 0; }
+        else { say("a syscall klug should not make on agnos"); return 97; }
+        # Trash what agnos does not promise to keep.
+        var junk = 0xDEADBEEFCAFE0001;
+        set_reg(R_CX, junk); set_reg(R_DX, junk); set_reg(R_SI, junk); set_reg(R_DI, junk);
+        set_reg(R_R8, junk); set_reg(R_R9, junk); set_reg(R_R10, junk); set_reg(R_R11, junk);
+        set_reg(R_AX, r);
+        syscall(_SYS_PTRACE, TRACE_SETREGS, pid, 0, &regs);
+    }
+    return 98;
+}
+
+fn main(): i64 {
+    args_init();
+    if (argc() < 4) { say("usage: agnosrun full|short|werr|kerr RINGFILE BIN [args]"); return 99; }
+    var fd = sys_open(argv(2), O_RDONLY, 0);
+    if (fd < 0) { say("cannot open the ring file"); return 99; }
+    var got = syscall(SYS_READ, fd, &ring, 131072);
+    while (got > 0) {
+        ring_len = ring_len + got;
+        got = syscall(SYS_READ, fd, &ring + ring_len, 131072 - ring_len);
+    }
+    syscall(SYS_CLOSE, fd);
+
+    # BIN's argv, and an empty environment.
+    var args[256];
+    var i = 3;
+    while (i < argc() && i < 34) { store64(&args + (i - 3) * 8, argv(i)); i = i + 1; }
+    store64(&args + (i - 3) * 8, 0);
+    var none = 0;
+
+    var pid = sys_fork();
+    if (pid == 0) {
+        syscall(_SYS_PTRACE, TRACE_ME, 0, 0, 0);
+        sys_execve(argv(3), &args, &none);
+        sys_exit_group(99);
+    }
+    var status = 0;
+    sys_waitpid(pid, &status, 0);                       # the stop its execve makes
+    if ((status & 255) != 127) { say("cannot run BIN"); return 99; }
+    var rc = run(argv(1), pid);
+    sys_kill(pid, 9);
+    return rc;
+}
+
+var exit_code = main();
+sys_exit_group(exit_code);

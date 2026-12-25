@@ -13,6 +13,8 @@
 # This repo had a live instance of exactly that risk: at 0.1.7 the vendored `lib/result.cyr` was the
 # v5.8.28 heap-form `Result` under a 6.6.0 `io.cyr`, while `build/klug_agnos` sat tracked and green.
 /build/
+# What a bare `cyrius build` leaves: the manifest's `output` is in the root.
+/klug
 
 # ⚠ CONSEQUENCE, RECORDED SO IT IS NOT A SURPRISE: agnos `scripts/burn/stage-tools.sh:129` stages
 # this repo (`stage_one klug src/main.cyr klug`) as a SIBLING row, and sibling rows do NOT auto-build

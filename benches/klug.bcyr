@@ -1,0 +1,80 @@
+# klug.bcyr — what a dump costs: klug_emit over a full 64 KB log, per lens and filter, into a
+# writer that takes everything and does nothing. Run: cyrius bench benches/klug.bcyr
+#
+# The log is mostly plain lines with a tagged one now and then, as a boot log is. The timer is one
+# raw clock_gettime, so this needs no stdlib module klug does not already vendor. Each row is the
+# fastest of BENCH_ROUNDS runs: a dump is short, and the fastest is the one nothing interrupted.
+
+include "lib/syscalls.cyr"
+include "lib/alloc.cyr"
+include "lib/fnptr.cyr"
+include "lib/string.cyr"
+include "lib/fmt.cyr"
+include "lib/io.cyr"
+include "lib/args.cyr"
+include "src/klug.cyr"
+
+var BENCH_ROUNDS = 400;
+var _log[8192];                 # 64 KB
+var _ts[2];
+
+fn _now(): i64 {
+    syscall(SYS_CLOCK_GETTIME, 1, &_ts);        # CLOCK_MONOTONIC
+    return load64(&_ts) * 1000000000 + load64(&_ts + 8);
+}
+
+fn _null_writer(p, len): i64 {
+    return len;
+}
+
+# Fill the log with whole copies of `plain` (seven of eight lines) and `tag` (the eighth).
+fn _fill(plain: cstring, tag: cstring): i64 {
+    var n = 0;
+    var k = 0;
+    while (1) {
+        var s = plain;
+        if ((k & 7) == 7) { s = tag; }
+        var l = strlen(s);
+        if (n + l > KLUG_RING_BYTES) { return n; }
+        memcpy(&_log + n, s, l);
+        n = n + l;
+        k = k + 1;
+    }
+    return n;
+}
+
+fn _row(name: cstring, n, src, min_level): i64 {
+    var best = 0;
+    var i = 0;
+    while (i < BENCH_ROUNDS) {
+        var t0 = _now();
+        klug_emit(min_level, &_log, n, src, &_null_writer, KLUG_WR_LINUX);
+        var dt = _now() - t0;
+        if (i == 0) { best = dt; }
+        if (dt < best) { best = dt; }
+        i = i + 1;
+    }
+    syscall(SYS_WRITE, 1, name, strlen(name));
+    syscall(SYS_WRITE, 1, ": ", 2);
+    print_num(best);
+    println(" ns");
+    return 0;
+}
+
+fn main(): i64 {
+    var n = _fill("[    4.123456] vfs: mounted agnos-fs on / (ro)\n",
+      "[    4.123456] [W] usb: port 3 is slow\n");
+    _row("ring   full", n, KLUG_SRC_RING, KLUG_LVL_ALL);
+    _row("ring   -w  ", n, KLUG_SRC_RING, KLUG_LVL_WARN);
+    _row("ring   -e  ", n, KLUG_SRC_RING, KLUG_LVL_ERR);
+    n = _fill("6,1234,4123456,-;usb 1-2: new high-speed USB device\n",
+      "4,1234,4123456,-;usb 1-2: slow\n SUBSYSTEM=usb\n");
+    _row("kmsg   -w  ", n, KLUG_SRC_KMSG, KLUG_LVL_WARN);
+    _row("kmsg   -e  ", n, KLUG_SRC_KMSG, KLUG_LVL_ERR);
+    n = _fill("<6>[    4.123456] usb 1-2: new high-speed USB device\n", "<4>[    4.123456] usb 1-2: slow\n");
+    _row("syslog -w  ", n, KLUG_SRC_SYSLOG, KLUG_LVL_WARN);
+    return 0;
+}
+
+var exit_code = main();
+syscall(SYS_EXIT, exit_code);

@@ -4,9 +4,9 @@
 # the dev host) and is integration-tested via the agnos exec path (`run /bin/klug`
 # on a booted kernel — see the agnos iron tracker, item H5) and, since 0.2.0, by
 # CI executing the host binary as root. What is host-testable in-process:
-#   · the ring lens, `klug_level_of(.., KLUG_SRC_RING)`, pinned against the kernel's
+#   · the ring lens, `klug_tag_level(.., KLUG_SRC_RING)`, pinned against the kernel's
 #     "[I] " / "[W] " / "[E] " prefix contract (core/klug.cyr's klug_info/warn/err);
-#   · the /dev/kmsg lens, `klug_level_of(.., KLUG_SRC_KMSG)`, pinned against the
+#   · the /dev/kmsg lens, `klug_tag_level(.., KLUG_SRC_KMSG)`, pinned against the
 #     dev-kmsg record format (syslog priority, continuation lines);
 #   · the write loop, `klug_write_loop`, driven through a scripted fake writer so
 #     every short-write / zero / errno arm of BOTH targets' policies runs here —
@@ -15,9 +15,10 @@
 #     that refuses a record that does not fit exactly as devkmsg_read does — so a log
 #     bigger than the buffer, -EAGAIN / -EPIPE / -EINTR and a failed read all run here;
 #   · the command line, `klug_args_open`: fake initial stacks for the reader, and this
-#     process's real stack for the frame walk that finds it;
+#     process's real one;
 #   · the syslog(2) source, `klug_syslog_dump`, driven through a scripted fake syslog(2)
-#     that hands out the newest whole lines that fit, as the kernel's does.
+#     that hands out the newest whole lines that fit, as the kernel's does;
+#   · what klug says on stderr, by standing a pipe in for fd 2 (_err_on / _err_off).
 
 include "lib/syscalls.cyr"
 include "lib/alloc.cyr"
@@ -29,8 +30,19 @@ include "lib/args.cyr"
 include "lib/assert.cyr"
 include "src/klug.cyr"
 
+# The level a filter gives the line `s`, and whether it carries a tag at all. Two questions for the
+# one klug_tag_level: an untagged line and an "[I] " both score ALL.
+fn _src_level(s, src): i64 {
+    return klug_line_level(s, klug_tag_level(s, strlen(s), src), src, KLUG_LVL_ALL);
+}
+
+fn _src_tagged(s, src): i64 {
+    if (klug_tag_level(s, strlen(s), src) >= 0) { return 1; }
+    return 0;
+}
+
 fn _level(s): i64 {
-    return klug_level_of(s, strlen(s), KLUG_SRC_RING);
+    return _src_level(s, KLUG_SRC_RING);
 }
 
 fn test_recognized_prefixes() {
@@ -50,16 +62,14 @@ fn test_unprefixed_lines_always_show() {
 }
 
 fn _tagged(s): i64 {
-    return klug_has_level_tag(s, strlen(s), KLUG_SRC_RING);
+    return _src_tagged(s, KLUG_SRC_RING);
 }
 
 fn test_tag_presence_is_distinct_from_level() {
-    # ⛔ THE WHOLE POINT: klug_level_of CANNOT answer "was there a tag?" — it returns
-    # KLUG_LVL_ALL (0) for a real "[I] " AND for an untagged boot line, because both
-    # must appear in a bare dump. Without a separate predicate, `klug -w` printing
-    # nothing is indistinguishable from a kernel that emits no tags at all — which is
-    # exactly what agnos ships today (klug_info/warn/err are all inside #ifdef
-    # EXEC_SELFTEST). These two asserts are what make that distinction testable.
+    # ⛔ THE WHOLE POINT: the level a line filters at CANNOT answer "was there a tag?" — it is
+    # KLUG_LVL_ALL (0) for a real "[I] " AND for an untagged boot line. Without the difference,
+    # `klug -w` printing nothing is indistinguishable from a kernel that emits no tags at all, which
+    # is exactly what agnos ships today (klug_info/warn/err are all inside #ifdef EXEC_SELFTEST).
     assert(_level("[I] booting\n") == KLUG_LVL_ALL, "info scores level 0 ...");
     assert(_tagged("[I] booting\n") == 1, "... but IS tagged");
     assert(_level("ext2: mounted\n") == KLUG_LVL_ALL, "plain line scores level 0 ...");
@@ -74,6 +84,26 @@ fn test_tag_recognizes_all_three_levels() {
     assert(_tagged("[X] weird\n") == 0, "unknown level char is NOT tagged");
     assert(_tagged("[E") == 0, "no closing bracket is NOT tagged");
     assert(_tagged("") == 0, "empty is NOT tagged");
+    assert(_tagged("[E]") == 0, "a tag is four bytes: too short is NOT tagged");
+    return 0;
+}
+
+fn test_tag_is_the_kernels_four_bytes() {
+    assert_eq(klug_tag_level("[    4.123456] [E] x", 18, KLUG_SRC_RING), 0 - 1, "a space past the end is not read");
+    # The kernel writes "[E] ", space included, even for an empty message. Anything looser takes a
+    # program's own brackets for a kernel error.
+    assert_eq(_tagged("[E] \n"), 1, "an empty message still has its tag");
+    assert_eq(_level("[E]xit  [W]rite\n"), KLUG_LVL_ALL, "a menu is not an error");
+    assert_eq(_tagged("[I]nstall  [Q]uit\n"), 0, "nor is it a tag");
+    assert_eq(_level("[EXT] x\n"), KLUG_LVL_ALL, "[EXT] is no tag");
+    assert_eq(_level("[WARN] x\n"), KLUG_LVL_ALL, "[WARN] is no tag");
+    assert_eq(_tagged("[INFO] x\n"), 0, "[INFO] is no tag");
+    assert_eq(_level("(E] x\n"), KLUG_LVL_ALL, "a tag opens with [");
+    assert_eq(_tagged("(E] x\n"), 0, "... or is none");
+    assert_eq(_level("[E) x\n"), KLUG_LVL_ALL, "and closes with ]");
+    # ⚠ A limit, on purpose: a tag further in is not seen. Looking for it would match any text that
+    # quotes one, klug's own stderr included. See klug_tag_level.
+    assert_eq(_tagged("[ASSIST] > [E] nvme0: timeout\n"), 0, "a tag behind a prompt is not at the start");
     return 0;
 }
 
@@ -112,6 +142,8 @@ fn test_time_prefix_needs_all_four_anchors() {
     assert(klug_time_prefix_len("[    4.123456X x", 16) == 0, "no closing bracket -> 0");
     assert(klug_time_prefix_len("[    4.123456]x ", 16) == 0, "no trailing space -> 0");
     assert(klug_time_prefix_len("[    4.1234", 11) == 0, "too short -> 0");
+    assert_eq(klug_time_prefix_len("[    4.123456] ", 15), 15, "the field and nothing after it");
+    assert_eq(klug_time_prefix_len("[    4.123456] ", 14), 0, "one byte short of it");
     return 0;
 }
 
@@ -139,11 +171,11 @@ fn test_ring_size_matches_kernel() {
 # ── /dev/kmsg lens ───────────────────────────────────────────────────────────────
 
 fn _klevel(s): i64 {
-    return klug_level_of(s, strlen(s), KLUG_SRC_KMSG);
+    return _src_level(s, KLUG_SRC_KMSG);
 }
 
 fn _ktagged(s): i64 {
-    return klug_has_level_tag(s, strlen(s), KLUG_SRC_KMSG);
+    return _src_tagged(s, KLUG_SRC_KMSG);
 }
 
 fn _kpri(s): i64 {
@@ -151,11 +183,11 @@ fn _kpri(s): i64 {
 }
 
 fn _kline(s, prev): i64 {
-    return klug_line_level(s, strlen(s), KLUG_SRC_KMSG, prev);
+    return klug_line_level(s, klug_tag_level(s, strlen(s), KLUG_SRC_KMSG), KLUG_SRC_KMSG, prev);
 }
 
 fn _rline(s, prev): i64 {
-    return klug_line_level(s, strlen(s), KLUG_SRC_RING, prev);
+    return klug_line_level(s, klug_tag_level(s, strlen(s), KLUG_SRC_RING), KLUG_SRC_RING, prev);
 }
 
 fn test_kmsg_priority_maps_to_level() {
@@ -200,6 +232,9 @@ fn test_kmsg_not_a_record_is_untagged() {
     assert(_ktagged("") == 0, "empty -> NOT tagged");
     assert(_ktagged("6,1,2,-;x\n") == 1, "an info record IS tagged (level 0, but present)");
     assert(_ktagged("3,1,2,-;x\n") == 1, "an err record is tagged");
+    assert_eq(_kpri("3:,x\n"), 0 - 1, "':' is past '9'");
+    assert_eq(_kpri("3/,x\n"), 0 - 1, "'/' is before '0'");
+    assert_eq(klug_kmsg_pri_level("3,x", 1), 0 - 1, "a comma past the end is not read");
     return 0;
 }
 
@@ -221,7 +256,7 @@ fn test_kmsg_continuation_lines_inherit_their_record() {
 
 fn test_lens_is_per_source_not_per_byte() {
     # ⛔ THE REASON THE LENS TAKES A SOURCE. The same bytes mean different things on the two logs:
-    # "3,1,2,-;x" is an alert-level record on /dev/kmsg and a ring-3 program's CSV line on agnos.
+    # "3,1,2,-;x" is an err record on /dev/kmsg and a ring-3 program's CSV line on agnos.
     # A lens that sniffed the bytes would make `klug -e` on agnos surface every program that ever
     # printed a number and a comma. Each source applies ONLY its own rule.
     assert(_klevel("3,1,2,-;x\n") == KLUG_LVL_ERR, "KMSG: '3,' is an err record");
@@ -235,7 +270,7 @@ fn test_lens_is_per_source_not_per_byte() {
     # A leading space is a continuation ONLY on /dev/kmsg. Ring-3 output that indents itself is
     # not continuing the kernel line above it.
     assert(_rline("  indented ring-3 output\n", KLUG_LVL_ERR) == KLUG_LVL_ALL, "RING: leading space never inherits");
-    assert(_rline("[E] x\n", KLUG_LVL_ALL) == KLUG_LVL_ERR, "RING: line_level is level_of");
+    assert(_rline("[E] x\n", KLUG_LVL_ALL) == KLUG_LVL_ERR, "RING: a tag is a tag");
     assert(KLUG_SRC_RING != KLUG_SRC_KMSG, "the two sources are distinct");
     return 0;
 }
@@ -358,6 +393,12 @@ fn test_write_loop_linux_eintr_retries() {
     assert_eq(_wr_run(KLUG_WR_LINUX), 0, "linux: two EINTRs then progress -> 0");
     assert_eq(_wr_calls, 4, "linux: each EINTR costs one retry");
     assert_eq(_wr_delivered_all(), 1, "linux: EINTR retry re-offers the same tail");
+    var saved = KLUG_STALL_MAX;
+    KLUG_STALL_MAX = 5;
+    _wr_reset(300); _wr_always(KLUG_EINTR);
+    assert_eq(_wr_run(KLUG_WR_LINUX), 1, "linux: -EINTR for ever -> 1");
+    assert_eq(_wr_calls, 6, "linux: exactly KLUG_STALL_MAX + 1 attempts");
+    KLUG_STALL_MAX = saved;
     return 0;
 }
 
@@ -371,8 +412,9 @@ fn test_write_loop_linux_zero_is_fatal() {
 }
 
 fn test_write_loop_linux_other_errno_is_fatal() {
-    # -EAGAIN (11): a non-blocking stdout (measured: 4095 of 52500 bytes, exit 0, before 0.1.5).
-    # Anything but -EINTR is fatal — and reported, which is what turns exit 0 into exit 1.
+    # Anything but -EINTR is fatal — and reported, which is what turns exit 0 into exit 1. That
+    # includes an -EAGAIN: klug_stdout_write waits for room itself and hands one on only when it
+    # cannot wait.
     _wr_reset(300); _wr_push(100); _wr_push(0 - 11);
     assert_eq(_wr_run(KLUG_WR_LINUX), 1, "linux: -EAGAIN -> 1");
     assert_eq(_wr_calls, 2, "linux: -EAGAIN stops the loop immediately");
@@ -405,10 +447,10 @@ fn test_write_loop_agnos_negative_is_fatal() {
 }
 
 fn test_write_loop_agnos_stall_is_bounded() {
-    # `klug | head`: the consumer is gone, the pipe never drains, agnos gives the writer no
-    # reader-gone signal. Without the bound klug hangs forever. The bound is KLUG_STALL_MAX
-    # consecutive no-progress calls; the call that finds the counter AT the bound fails, so
-    # exactly MAX + 1 calls are made. Run at a small bound for precision ...
+    # An output that takes nothing and never fails must not hold klug for ever. The bound is
+    # KLUG_STALL_MAX consecutive no-progress calls; the call that finds the counter AT the bound
+    # fails, so exactly MAX + 1 calls are made. At a small bound only: the shipped one is 100,000
+    # real yields, which took minutes whenever another program shared the CPU.
     var saved = KLUG_STALL_MAX;
     KLUG_STALL_MAX = 5;
     _wr_reset(300); _wr_always(0);
@@ -416,10 +458,6 @@ fn test_write_loop_agnos_stall_is_bounded() {
     assert_eq(_wr_calls, 6, "agnos: exactly KLUG_STALL_MAX + 1 attempts");
     assert_eq(_wr_sunk, 0, "agnos: nothing was delivered");
     KLUG_STALL_MAX = saved;
-    # ... and once at the SHIPPED bound, so the constant is proven finite, not just declared.
-    _wr_reset(300); _wr_always(0);
-    assert_eq(_wr_run(KLUG_WR_AGNOS), 1, "agnos: production bound terminates -> 1");
-    assert_eq(_wr_calls, KLUG_STALL_MAX + 1, "agnos: production bound is KLUG_STALL_MAX + 1 attempts");
     return 0;
 }
 
@@ -446,7 +484,8 @@ fn test_write_loop_agnos_stall_resets_on_progress() {
 }
 
 fn test_write_loop_production_constants() {
-    assert_eq(KLUG_STALL_MAX, 100000, "shipped stall bound is 100000 yields");
+    assert_eq(KLUG_STALL_MAX, 100000, "shipped stall bound is 100000 retries");
+    assert_eq(KLUG_WR_NATIVE, KLUG_WR_LINUX, "the host build writes under the Linux policy");
     assert_eq(KLUG_EINTR, 0 - 4, "EINTR is -4");
     assert(KLUG_WR_LINUX != KLUG_WR_AGNOS, "the two policies are distinct");
     return 0;
@@ -591,6 +630,9 @@ var _rd_const_on = 0;    # 1: ignore the script, return _rd_const on EVERY call
 var _rd_const = 0;
 var _rd_calls = 0;
 var _rd_min_offer = 0;   # the smallest `len` any read was offered
+var _rd_end = 0;         # the end of the drain's buffer: every offer must reach it and stop there
+var _rd_bad_end = 0;     # set if one did not
+var _rd_late = 0;        # reads made after something had been written
 var _rd_bad_fd = 0;      # set if a read went to any fd but the one the drain was handed
 var _rd_buf[12];         # the drain's 96-byte batch buffer
 var _rd_all[64];         # 512 B: every scripted record, in order — what a bare dump must print
@@ -600,7 +642,7 @@ fn _rd_reset(): i64 {
     _wr_reset(0);
     _wr_strict = 0;
     _rd_len = 0; _rd_const_on = 0; _rd_const = 0; _rd_calls = 0;
-    _rd_min_offer = 1000000; _rd_bad_fd = 0; _rd_all_len = 0;
+    _rd_min_offer = 1000000; _rd_bad_fd = 0; _rd_late = 0; _rd_bad_end = 0; _rd_all_len = 0;
     memset(&_rd_all, 0, 512);
     return 0;
 }
@@ -624,6 +666,8 @@ fn _rd_always(r): i64 {
 
 fn _fake_reader(fd, p, len): i64 {
     if (fd != 7) { _rd_bad_fd = 1; }
+    if (p + len != _rd_end) { _rd_bad_end = 1; }
+    if (_wr_calls > 0) { _rd_late = _rd_late + 1; }
     if (len < _rd_min_offer) { _rd_min_offer = len; }
     var i = _rd_calls;
     _rd_calls = _rd_calls + 1;
@@ -637,12 +681,23 @@ fn _fake_reader(fd, p, len): i64 {
     return n;
 }
 
-fn _drain(min_level): i64 {
+fn _drain_into(buf, cap, min_level): i64 {
     var saved = KLUG_KMSG_REC_MAX;
+    var waits = KLUG_KMSG_WAITS;
+    var doubts = KLUG_KMSG_DOUBTS;
     KLUG_KMSG_REC_MAX = 32;
-    var rc = klug_kmsg_drain(&_fake_reader, 7, &_rd_buf, 96, min_level, &_fake_writer, KLUG_WR_LINUX);
+    KLUG_KMSG_WAITS = 2;
+    KLUG_KMSG_DOUBTS = 0;
+    _rd_end = buf + cap;
+    var rc = klug_kmsg_drain(&_fake_reader, 7, 0 - 1, buf, cap, min_level, &_fake_writer, KLUG_WR_LINUX);
     KLUG_KMSG_REC_MAX = saved;
+    KLUG_KMSG_WAITS = waits;
+    KLUG_KMSG_DOUBTS = doubts;
     return rc;
+}
+
+fn _drain(min_level): i64 {
+    return _drain_into(&_rd_buf, 96, min_level);
 }
 
 # The first `n` bytes of the scripted records — and nothing else — reached stdout.
@@ -669,6 +724,7 @@ fn test_drain_dumps_a_log_bigger_than_the_buffer() {
     assert_eq(_rd_calls, 13, "twelve records + the -EAGAIN that ends the log");
     assert_eq(_wr_calls, 3, "three batches (5 + 5 + 2 records) -> three writes");
     assert_eq(_rd_bad_fd, 0, "every read went to the fd the drain was handed");
+    assert_eq(_rd_bad_end, 0, "every read was offered the rest of the buffer, and nothing past it");
     return 0;
 }
 
@@ -722,9 +778,329 @@ fn test_drain_eagain_and_zero_end_the_log() {
     assert_eq(_drain(KLUG_LVL_ALL), 0, "0 (EOF) -> 0");
     assert_eq(_sink_is("6,1,10,-;a01\n"), 1, "0 ends the log: nothing after it is read");
     assert_eq(_rd_calls, 2, "0: no read after it");
+    return 0;
+}
+
+fn test_drain_no_record_is_not_the_log() {
+    # ⛔ Containers bind /dev/null over /dev/kmsg. It opens, and through 0.3.3 it was an empty dump,
+    # exit 0 and nothing said, with the log one syslog(2) call away. -1 is klug_dump's cue to make it.
     _rd_reset();
-    assert_eq(_drain(KLUG_LVL_ALL), 0, "an empty log -> 0");
-    assert_eq(_wr_calls, 0, "an empty log writes nothing");
+    assert_eq(_drain(KLUG_LVL_ALL), 0 - 1, "caught up at once, and again -> not the log");
+    assert_eq(_rd_calls, 3, "it is asked a few times");
+    _rd_reset(); _rd_push(0);
+    assert_eq(_drain(KLUG_LVL_WARN), 0 - 1, "end of file at once (/dev/null) -> not the log");
+    assert_eq(_rd_calls, 1, "and that once");
+    _rd_reset(); _rd_push(0 - 21);
+    _err_on();
+    assert_eq(_drain(KLUG_LVL_ALL), 0 - 1, "-EISDIR at once -> not the log");
+    assert_eq(_err_off(), 0, "... and nothing is said: the log may come yet");
+    assert_eq(_wr_calls, 0, "nothing is written");
+    return 0;
+}
+
+fn test_drain_puts_back_a_lost_newline() {
+    # ⛔ The kernel cuts a record at 2 KB, and one byte of ASCII after the cut takes its newline too.
+    # The next record then landed on the same line and took its level: a hidden error.
+    _rd_reset(); _rd_push("6,1,10,-;cut"); _rd_push("3,2,10,-;err\n");
+    assert_eq(_drain(KLUG_LVL_ERR), 0, "-e over a cut record -> 0");
+    assert_eq(_sink_is("3,2,10,-;err\n"), 1, "-e: the error after it is its own line");
+    _rd_reset(); _rd_push("6,1,10,-;cut"); _rd_push("3,2,10,-;err\n"); _rd_push("4,3,10,-;end");
+    _drain(KLUG_LVL_ALL);
+    assert_eq(_sink_is("6,1,10,-;cut\n3,2,10,-;err\n4,3,10,-;end\n"), 1, "bare: three records, three lines");
+    # A read that fills its offer is not a cut record, and there is no room for a newline either.
+    _rd_reset(); _rd_push("6,1,10,-;abcdefghijklmnopqrstuvw");
+    _drain_into(&_rd_buf, 32, KLUG_LVL_ALL);
+    assert_eq(_sink_is("6,1,10,-;abcdefghijklmnopqrstuvw"), 1, "a full read is left as it is");
+    _rd_reset();
+    _rd_push("6,1,10,-;abcdef\n"); _rd_push("6,1,10,-;bcdefg\n");
+    _rd_push("6,1,10,-;cdefgh\n"); _rd_push("6,1,10,-;defghi\n");
+    _rd_push("6,1,10,-;abcdefghijklmnopqrstuvw");       # 32 bytes, into the 32 that are left
+    _drain(KLUG_LVL_ALL);
+    assert_eq(_sink_is(&_rd_all), 1, "... also when it fills what other records left of the buffer");
+    return 0;
+}
+
+fn test_drain_reads_it_all_before_it_writes() {
+    # ⛔ `klug | less`: the write waits as long as the reader likes, and records klug has not read by
+    # then are overwritten. With room for the log, no read may come after the first write.
+    _rd_reset(); _rd_twelve();
+    var room[256];
+    assert_eq(_drain_into(&room, 256, KLUG_LVL_ALL), 0, "room for the whole log -> 0");
+    assert_eq(_sink_is(&_rd_all), 1, "the whole log");
+    assert_eq(_rd_late, 0, "every read came before the first write");
+    assert_eq(_wr_calls, 1, "which was the only one");
+    _rd_reset(); _rd_twelve();
+    _drain(KLUG_LVL_ALL);
+    assert(_rd_late > 0, "harness: without the room it has to stream");
+    return 0;
+}
+
+# A log that something else is writing: records numbered from 1000, and a mark parked at _gr_end.
+# It scribbles over all it is offered before it answers, as only the bytes it returns are promised.
+var _gr_next = 0;        # the next record's number
+var _gr_end = 0;         # where the log ended when the drain started
+var _gr_stop = 0;        # and where it stops growing
+var _gr_marks = 0;       # reads of the mark
+var _gr_junk = 0;        # 1: what the mark yields is no record; 2: it never yields one
+var _gr_wide = 0;        # the longest dump the writer was handed at once
+
+fn _gr_record(p, seq): i64 {
+    memcpy(p, "6,0000,10,-;x\n", 14);
+    store8(p + 2, 48 + seq / 1000);
+    store8(p + 3, 48 + (seq / 100) % 10);
+    store8(p + 4, 48 + (seq / 10) % 10);
+    store8(p + 5, 48 + seq % 10);
+    return 14;
+}
+
+# The mark is a real file, because parking it is a real lseek: its offset says that it was parked, and
+# only the END of the file is the end. The log is an fd that nothing can have, or an inherited one
+# more or less could give the mark its number.
+enum GrowFd { GR_LOG = 7000; }
+var _gr_mark = 0;        # its fd
+var _gr_parks = 0;       # how often it was
+var _gr_ahead = 0;       # how much more has been logged by then than klug has read
+var _gr_other = 0;       # reads of anything that is not the log
+var _gr_jump = 0;        # at this record the kernel overwrites 1,000 klug has not reached
+var _gr_false = 0;       # at this record the log says that it has ended …
+var _gr_lies = 0;        # … this many times
+var _gr_slow = 0;        # from this record on it says so before every record
+var _gr_asked = 0;       # it has just said so
+var _gr_doubts = 0;      # KLUG_KMSG_DOUBTS
+
+fn _gr_parked(fd): i64 {
+    var at = syscall(SYS_LSEEK, fd, 0, 1);
+    if (at == 0) { return 0; }
+    var end = syscall(SYS_LSEEK, fd, 0, 2);
+    syscall(SYS_LSEEK, fd, 0, 0);
+    if (at == end) { return 1; }
+    return 0;
+}
+
+fn _grow_reader(fd, p, len): i64 {
+    memset(p, 90, len);
+    if (fd != GR_LOG) {
+        _gr_other = _gr_other + 1;
+        if (fd != _gr_mark) { return 0 - 9; }
+        _gr_marks = _gr_marks + 1;
+        if (_gr_marks == 1) { return KLUG_EAGAIN; }     # nothing new yet
+        if (_gr_marks == 2) { return KLUG_EPIPE; }      # its record has gone: ask again
+        if (_gr_junk == 1) { memcpy(p, "junk\n", 5); return 5; }
+        if (_gr_junk == 2) { return KLUG_EPIPE; }
+        if (_gr_parked(fd) == 1) {
+            _gr_parks = _gr_parks + 1;
+            _gr_end = _gr_next + _gr_ahead;
+        }
+        if (_gr_end >= _gr_stop) { return KLUG_EAGAIN; }
+        return _gr_record(p, _gr_end);
+    }
+    if (_gr_next == _gr_false && _gr_lies > 0) { _gr_lies = _gr_lies - 1; return KLUG_EAGAIN; }
+    if (_gr_next == _gr_jump) { _gr_next = _gr_next + 1000; return KLUG_EPIPE; }
+    if (_gr_next == _gr_stop) { return KLUG_EAGAIN; }
+    if (_gr_slow > 0 && _gr_next >= _gr_slow) {
+        _gr_asked = 1 - _gr_asked;
+        if (_gr_asked == 1) { return KLUG_EAGAIN; }
+    }
+    _gr_next = _gr_next + 1;
+    return _gr_record(p, _gr_next - 1);
+}
+
+fn _gr_writer(p, len): i64 {
+    if (len > _gr_wide) { _gr_wide = len; }
+    var i = 0;
+    while (i < len) {                                   # whole records, none missing, none scribbled
+        var want[16];
+        _gr_record(&want, 1000 + (_wr_sunk + i) / 14);
+        if (memeq(p + i, &want, 14) == 0) { _wr_bad = 1; }
+        i = i + 14;
+    }
+    _wr_sunk = _wr_sunk + len;
+    return len;
+}
+
+var _wr_bad = 0;
+
+# Drain records 1000.._stop-1 of a log that ended at `end` when klug started; `mark` 0 is none.
+fn _grow(end, stop, mark): i64 {
+    var room[1024];
+    var saved = KLUG_KMSG_REC_MAX;
+    var chase = KLUG_KMSG_CHASE;
+    var laps = KLUG_KMSG_LAPS;
+    var waits = KLUG_KMSG_WAITS;
+    var doubts = KLUG_KMSG_DOUBTS;
+    KLUG_KMSG_REC_MAX = 32;
+    KLUG_KMSG_CHASE = 10;
+    KLUG_KMSG_LAPS = 3;
+    KLUG_KMSG_WAITS = 4;
+    KLUG_KMSG_DOUBTS = _gr_doubts;
+    _wr_reset(0);
+    _wr_bad = 0; _gr_next = 1000; _gr_end = end; _gr_stop = stop; _gr_marks = 0; _gr_wide = 0;
+    _gr_parks = 0; _gr_other = 0; _gr_asked = 0;
+    _gr_mark = 0 - 1;
+    if (mark == 1) { _gr_mark = sys_open("/proc/self/exe", O_RDONLY, 0); }
+    _err_on();
+    var rc = klug_kmsg_drain(&_grow_reader, GR_LOG, _gr_mark, &room, 1024, KLUG_LVL_ALL, &_gr_writer, KLUG_WR_LINUX);
+    _err_off();
+    if (mark == 1) { syscall(SYS_CLOSE, _gr_mark); }
+    KLUG_KMSG_REC_MAX = saved;
+    KLUG_KMSG_CHASE = chase;
+    KLUG_KMSG_LAPS = laps;
+    KLUG_KMSG_WAITS = waits;
+    KLUG_KMSG_DOUBTS = doubts;
+    return rc;
+}
+
+fn test_drain_ends_while_the_log_grows() {
+    # ⛔ A log fed as fast as it is read, by a flood or by klug's own output, never says -EAGAIN. The
+    # mark says where it ended when klug started; 10 records on, klug reads 3 laps more and stops.
+    _gr_ahead = 200;
+    assert_eq(_grow(1300, 9000, 1), 0, "a log that does not end -> 0");
+    assert_eq(_gr_parks, 3, "the mark is parked again for each lap, and not after the last");
+    assert(_gr_next > 1310 + 600, "each lap is all that was logged by its start");
+    assert(_gr_next < 1310 + 900, "and then klug stops");
+    assert_eq(_wr_sunk, (_gr_next - 1000) * 14, "everything read is dumped");
+    assert_eq(_wr_bad, 0, "in order, and the mark's reads left nothing in it");
+    assert_eq(_err_has("the log kept growing"), 1, "stderr says that it stopped");
+    assert_eq(_err_has("have everything since klug was started"), 1, "... and what is not in the dump");
+    assert_eq(_grow(1300, 1309, 1), 0, "a busy box -> 0");
+    assert_eq(_wr_sunk, 309 * 14, "the few records logged meanwhile are in the dump");
+    assert_eq(_gr_parks, 0, "without a lap");
+    assert_eq(_gr_marks, 3, "the mark is asked every 64 records, and again at an -EPIPE, until it answers");
+    assert_eq(_err_has("klug"), 0, "and nothing is said");
+    # ⛔ A pager sat on its screen while the log grew, and then it went quiet. The end of it counts most.
+    _gr_ahead = 700;
+    assert_eq(_grow(1100, 1800, 1), 0, "a log that grew a lot and has stopped -> 0");
+    assert_eq(_wr_sunk, 800 * 14, "is dumped to its last record");
+    assert_eq(_err_has("klug"), 0, "and nothing is said");
+    _gr_ahead = 150;
+    assert_eq(_grow(1100, 1500, 1), 0, "... also when it stops in the last lap -> 0");
+    assert_eq(_gr_parks, 3, "harness: that was the last");
+    assert_eq(_wr_sunk, 500 * 14, "to its last record");
+    assert_eq(_err_has("klug"), 0, "and nothing is said");
+    # ⛔ A flood overwrites what klug has not reached, and moves it 1,000 numbers past the end.
+    _gr_jump = 1050;
+    _gr_ahead = 200;
+    _grow(1100, 9000, 1);
+    _gr_jump = 0;
+    assert_eq(_gr_parks, 3, "records klug never saw do not count as read: it does its laps");
+    assert(_wr_sunk > 600 * 14, "and they are not empty");
+    _gr_jump = 1090;                                    # 990 numbers past the end, and 5 records there
+    _grow(1100, 2095, 1);
+    _gr_jump = 0;
+    assert_eq(_gr_parks, 0, "... also when there are too few of them for a lap");
+    assert_eq(_wr_sunk, 95 * 14, "all of which are dumped");
+    _gr_junk = 1;
+    assert_eq(_grow(1100, 1400, 1), 0, "a mark that yields no record -> 0");
+    assert_eq(_wr_sunk, 400 * 14, "is no end: the whole log");
+    _gr_junk = 2;
+    assert_eq(_grow(1100, 1400, 1), 0, "a mark whose records are always gone is not asked for ever -> 0");
+    _gr_junk = 0;
+    assert_eq(_wr_sunk, 400 * 14, "nor is it an end");
+    assert_eq(_grow(1100, 1400, 0), 0, "no mark -> 0");
+    assert_eq(_wr_sunk, 400 * 14, "the whole log");
+    assert_eq(_gr_other, 0, "and nothing else is read");
+    return 0;
+}
+
+fn test_drain_does_not_believe_a_false_end() {
+    # ⛔ Under a flood a read can say -EAGAIN with the whole ring still to come. The dump then ended
+    # early, or, on the very first read, was empty: exit 0 both times.
+    _gr_ahead = 0;
+    _gr_false = 1050; _gr_lies = 3;
+    assert_eq(_grow(1100, 1200, 1), 0, "an end before the mark -> 0");
+    assert_eq(_wr_sunk, 200 * 14, "is none: the whole log");
+    assert_eq(_err_has("klug"), 0, "and nothing is said");
+    _gr_false = 1100; _gr_lies = 1;
+    _grow(1100, 1200, 1);
+    assert_eq(_wr_sunk, 100 * 14, "one at the mark is an end: what comes next was not there at the start");
+    _gr_false = 1099; _gr_lies = 1;
+    _grow(1100, 1200, 1);
+    assert_eq(_wr_sunk, 200 * 14, "one record before it is not");
+    _gr_false = 1000; _gr_lies = 4;
+    assert_eq(_grow(1100, 1200, 0), 0, "an end before the first record, and no mark -> 0");
+    assert_eq(_wr_sunk, 200 * 14, "is none either");
+    _gr_false = 1050; _gr_lies = 100;
+    var t0 = sys_clock_monotonic_ns();
+    assert_eq(_grow(1100, 1200, 1), 1, "a log that will not go on is a failed read -> 1");
+    assert(sys_clock_monotonic_ns() - t0 >= 4000000, "that was given time: 1 ms between two reads");
+    assert_eq(_wr_sunk, 50 * 14, "with what there was of it in the dump");
+    assert_eq(_err_has("INCOMPLETE"), 1, "and stderr says so");
+    assert_eq(_gr_lies, 95, "after five reads");
+    _gr_false = 1000; _gr_lies = 100;
+    assert_eq(_grow(1100, 1200, 1), 0 - 1, "one that yields no record at all is not the log -> -1");
+    _gr_false = 0; _gr_lies = 0;
+    return 0;
+}
+
+fn test_drain_doubts_an_end_it_cannot_check() {
+    # ⛔ A record that is still being written hides the finished ones behind it. The mark was parked at
+    # that same record, so it has no number to hold against the end: exit 0, nothing said, and the
+    # newest error is not in the dump.
+    _gr_ahead = 300;                                    # a mark parked again gets no number either
+    _gr_doubts = 5;
+    _gr_false = 1050; _gr_lies = 5;
+    var t0 = sys_clock_monotonic_ns();
+    assert_eq(_grow(9999, 1200, 1), 0, "an end, and a mark without a number -> 0");
+    assert_eq(_wr_sunk, 200 * 14, "is asked about again: the whole log");
+    assert_eq(_err_has("klug"), 0, "and nothing is said");
+    assert(sys_clock_monotonic_ns() - t0 >= 5000000, "1 ms between two reads");
+    _gr_false = 1050; _gr_lies = 5;
+    _grow(9999, 1200, 0);
+    assert_eq(_wr_sunk, 200 * 14, "... also without a mark");
+    _gr_jump = 1050; _gr_false = 2070; _gr_lies = 1;
+    _grow(1100, 2300, 1);
+    _gr_jump = 0;
+    assert_eq(_wr_sunk, 300 * 14, "... and when a gap has carried klug past the mark's number");
+    # ⛔ Something that logs every 2 ms has a record ready at every other read. That is no reason to stay.
+    _gr_false = 0; _gr_lies = 0;
+    _gr_slow = 1100;
+    assert_eq(_grow(9999, 1200, 1), 0, "a log that grows slowly -> 0");
+    assert_eq(_wr_sunk, 105 * 14, "is asked five times in all, not five times after each record");
+    assert_eq(_err_has("klug"), 0, "and nothing is said");
+    _gr_slow = 0; _gr_doubts = 0; _gr_ahead = 0;
+    return 0;
+}
+
+fn test_kmsg_mark_is_at_the_end() {
+    # A mark left at the OLDEST record would end the dump of a big log in the middle.
+    var byte[8];
+    var mark = klug_kmsg_mark("/proc/self/exe");
+    assert(mark >= 0, "a file has an end to park at");
+    assert_eq(syscall(SYS_READ, mark, &byte, 1), 0, "and that is where it is");
+    syscall(SYS_CLOSE, mark);
+    var none = klug_kmsg_mark("/dev/null");
+    assert(none >= 0, "an end at 0 is an end: that is what /dev/kmsg says");
+    syscall(SYS_CLOSE, none);
+    assert_eq(klug_kmsg_mark("/nonexistent"), 0 - 1, "nothing to open: no mark");
+    var fds[8];
+    sys_pipe(&fds);
+    var path[32];
+    memcpy(&path, "/proc/self/fd/00", 17);
+    store8(&path + 14, 48 + load32(&fds) / 10);
+    store8(&path + 15, 48 + load32(&fds) % 10);
+    if (load32(&fds) < 10) { store8(&path + 14, 48 + load32(&fds)); store8(&path + 15, 0); }
+    var free = sys_dup(1);
+    syscall(SYS_CLOSE, free);
+    assert_eq(klug_kmsg_mark(&path), 0 - 1, "a pipe cannot be parked: no mark");
+    assert_eq(sys_dup(1), free, "... and its fd is given back");
+    syscall(SYS_CLOSE, free);
+    syscall(SYS_CLOSE, load32(&fds));
+    syscall(SYS_CLOSE, load32(&fds + 4));
+    return 0;
+}
+
+fn test_kmsg_seq() {
+    assert_eq(klug_kmsg_seq("6,1234,10,-;x\n", 14), 1234, "the field after the priority");
+    assert_eq(klug_kmsg_seq("190,0,10,-;x\n", 13), 0, "record 0");
+    assert_eq(klug_kmsg_seq("12,9090,1,-;x\n", 14), 9090, "a two-digit priority, and every digit there is");
+    assert_eq(klug_kmsg_seq("6,12/4", 6), 12, "'/' is no digit");
+    assert_eq(klug_kmsg_seq("6,12:4", 6), 12, "nor is ':'");
+    assert_eq(klug_kmsg_seq("6,18446744,1,-;x\n", 17), 18446744, "a long uptime");
+    assert_eq(klug_kmsg_seq("junk\n", 5), 0 - 1, "no comma");
+    assert_eq(klug_kmsg_seq("6,x", 3), 0 - 1, "no number");
+    assert_eq(klug_kmsg_seq("6,", 2), 0 - 1, "nothing after the comma");
+    assert_eq(klug_kmsg_seq("6,1234", 4), 12, "nothing past the end is read");
+    assert_eq(klug_kmsg_seq("6,5", 1), 0 - 1, "... nor looked for");
     return 0;
 }
 
@@ -739,6 +1115,22 @@ fn test_drain_epipe_is_a_gap_not_the_end() {
     assert_eq(_drain(KLUG_LVL_ALL), 0, "-EPIPE -> 0, and the drain goes on");
     assert_eq(_sink_is(&_rd_all), 1, "-EPIPE: every record after the gap delivered");
     assert_eq(_rd_calls, 7, "-EPIPE: one re-read per -EPIPE");
+    _rd_reset(); _rd_push("6,1,10,-;a01
+"); _rd_push(KLUG_EPIPE); _rd_push("6,1,10,-;a02
+");
+    _err_on();
+    _drain(KLUG_LVL_ALL);
+    _err_off();
+    assert_eq(_err_has("the dump has a GAP"), 1, "-EPIPE between two records: stderr says so");
+    # On a full ring the oldest record often goes between the open and the first read. The dump starts
+    # at the oldest there is, as it always does, and a note about a hole would be false.
+    _rd_reset(); _rd_push(KLUG_EPIPE); _rd_push("6,1,10,-;a01
+"); _rd_push("6,1,10,-;a02
+");
+    _err_on();
+    assert_eq(_drain(KLUG_LVL_ALL), 0, "-EPIPE before the first record -> 0");
+    assert_eq(_err_off(), 0, "is no gap, and nothing is said");
+    assert_eq(_sink_is(&_rd_all), 1, "and every record there is gets dumped");
     return 0;
 }
 
@@ -773,10 +1165,10 @@ fn test_drain_retries_are_bounded() {
     var saved = KLUG_STALL_MAX;
     KLUG_STALL_MAX = 5;
     _rd_reset(); _rd_always(KLUG_EPIPE);
-    assert_eq(_drain(KLUG_LVL_ALL), 1, "-EPIPE forever -> 1");
+    assert_eq(_drain(KLUG_LVL_ALL), 0 - 1, "-EPIPE forever, and no record -> not the log");
     assert_eq(_rd_calls, 6, "-EPIPE forever: exactly KLUG_STALL_MAX + 1 reads");
     _rd_reset(); _rd_always(KLUG_EINTR);
-    assert_eq(_drain(KLUG_LVL_ALL), 1, "-EINTR forever -> 1");
+    assert_eq(_drain(KLUG_LVL_ALL), 0 - 1, "-EINTR forever, and no record -> not the log");
     assert_eq(_rd_calls, 6, "-EINTR forever: exactly KLUG_STALL_MAX + 1 reads");
     _rd_reset();
     _rd_push(KLUG_EPIPE); _rd_push(KLUG_EPIPE); _rd_push(KLUG_EPIPE); _rd_push(KLUG_EPIPE); _rd_push(KLUG_EPIPE);
@@ -810,10 +1202,399 @@ fn test_drain_write_failure_stops_reading() {
 }
 
 fn test_drain_production_constants() {
-    assert_eq(KLUG_KMSG_REC_MAX, 8192, "a /dev/kmsg record is at most CONSOLE_EXT_LOG_MAX = 8192 B");
+    assert_eq(KLUG_KMSG_REC_MAX, 8192, "no kernel hands out a /dev/kmsg record over 8192 B");
     assert(KLUG_RING_BYTES >= KLUG_KMSG_REC_MAX * 4, "the 64 KB buffer holds several worst-case records");
     assert_eq(KLUG_EAGAIN, 0 - 11, "EAGAIN is -11");
     assert_eq(KLUG_EPIPE, 0 - 32, "EPIPE is -32");
+    # What klug holds counts against its memory cgroup, and one that is too small kills it unheard.
+    assert(KLUG_KMSG_ROOM <= 2097152, "klug never holds more than 2 MB of the log");
+    assert(KLUG_KMSG_ROOM > 1048576, "and reads more than 1 MB of it before its first write");
+    assert(KLUG_KMSG_CHASE >= 4096, "a busy box is no flood");
+    assert(KLUG_KMSG_LAPS >= 4, "a pager may stop a few times");
+    assert(KLUG_KMSG_WAITS >= 20, "a false end has been seen to last 10 ms");
+    assert(KLUG_KMSG_WAITS <= 1000, "and nobody waits long for a log that is not there");
+    assert(KLUG_KMSG_DOUBTS >= 10, "a false end has been seen to last 10 ms");
+    assert(KLUG_KMSG_DOUBTS <= 50, "and every dump of a quiet log waits this long");
+    return 0;
+}
+
+# What klug says on fd 2. _err_on stands a pipe in for it, _err_off puts it back and returns how
+# many bytes arrived. They are in _err_text, NUL-terminated.
+var _err_text[512];         # 4 KB
+var _err_pipe[1];           # int[2]
+var _err_keep = 0;
+
+fn _err_on(): i64 {
+    sys_pipe(&_err_pipe);
+    fd_set_nonblocking(load32(&_err_pipe));
+    _err_keep = sys_dup(2);
+    sys_dup2(load32(&_err_pipe + 4), 2);
+    return 0;
+}
+
+fn _err_off(): i64 {
+    sys_dup2(_err_keep, 2);
+    syscall(SYS_CLOSE, _err_keep);
+    syscall(SYS_CLOSE, load32(&_err_pipe + 4));
+    var n = syscall(SYS_READ, load32(&_err_pipe), &_err_text, 4095);
+    syscall(SYS_CLOSE, load32(&_err_pipe));
+    if (n < 0) { n = 0; }
+    store8(&_err_text + n, 0);
+    return n;
+}
+
+fn _err_has(s): i64 {
+    var n = strlen(&_err_text);
+    var m = strlen(s);
+    var i = 0;
+    while (i + m <= n) {
+        if (memeq(&_err_text + i, s, m) == 1) { return 1; }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn test_emit_runs_at_the_edges_of_the_log() {
+    _emit(KLUG_LVL_WARN, "3,1,1,-;a\n4,2,2,-;b\n6,3,3,-;c\n3,4,4,-;d\n", KLUG_SRC_KMSG);
+    assert_eq(_sink_is("3,1,1,-;a\n4,2,2,-;b\n3,4,4,-;d\n"), 1, "a run that opens the log");
+    _emit(KLUG_LVL_ERR, "3,1,1,-;a\n3,2,2,-;b", KLUG_SRC_KMSG);
+    assert_eq(_sink_is("3,1,1,-;a\n3,2,2,-;b"), 1, "a run that is the whole log, its last line unterminated");
+    _emit(KLUG_LVL_ERR, "6,1,1,-;a\n3,2,2,-;b", KLUG_SRC_KMSG);
+    assert_eq(_sink_is("3,2,2,-;b"), 1, "an unterminated last line that is its own run");
+    _emit(KLUG_LVL_ERR, "\n[E] x\n", KLUG_SRC_RING);
+    assert_eq(_sink_is("[E] x\n"), 1, "a log that opens with a newline");
+    _emit(KLUG_LVL_WARN, " SUBSYSTEM=x\n6,1,1,-;a\n", KLUG_SRC_KMSG);
+    assert_eq(_wr_calls, 0, "a continuation with no record before it is not an error");
+    return 0;
+}
+
+fn test_emit_last_write_failing_is_a_failure() {
+    _wr_reset(0); _wr_strict = 0; _wr_push(0 - 28);
+    var log = "6,1,1,-;a\n3,2,2,-;b\n";
+    assert_eq(klug_emit(KLUG_LVL_ERR, log, strlen(log), KLUG_SRC_KMSG, &_fake_writer, KLUG_WR_LINUX), 1,
+      "-ENOSPC on the only run -> 1");
+    _rd_reset();
+    _rd_push("3,1,10,-;e01\n"); _rd_push("3,1,10,-;e02\n"); _rd_push("3,1,10,-;e03\n");
+    _rd_push("3,1,10,-;e04\n"); _rd_push("3,1,10,-;e05\n"); _rd_push("3,1,10,-;e06\n");
+    _wr_push(65); _wr_push(0 - 28);
+    assert_eq(_drain(KLUG_LVL_ERR), 1, "-ENOSPC on the last batch -> 1");
+    return 0;
+}
+
+fn test_emit_escapes_what_a_terminal_would_obey() {
+    # ⛔ A process name of ESC ] 0 ; made a terminal swallow every later line of the log. The
+    # kernel escapes /dev/kmsg itself; klug has to do the other two.
+    _emit(KLUG_LVL_ALL, "<6>a\x1b]0;b\x07\x7f\x80\x9b\\\tc\n<3>d\x1f ~\n", KLUG_SRC_SYSLOG);
+    assert_eq(_sink_is("<6>a\\x1b]0;b\\x07\\x7f\\x80\\x9b\\x5c\\x09c\n<3>d\\x1f ~\n"), 1,
+      "syslog(2): /dev/kmsg's own rule");
+    _emit(KLUG_LVL_ERR, "<6>a\n<3>b\x1b[2Jc\n<6>d\n", KLUG_SRC_SYSLOG);
+    assert_eq(_sink_is("<3>b\\x1b[2Jc\n"), 1, "... under a filter too");
+    _emit(KLUG_LVL_ALL, "caf\xc3\xa9\tC:\\x ~\x1f\x20\x1b[8m\x7f\r\n", KLUG_SRC_RING);
+    assert_eq(_sink_is("caf\xc3\xa9\tC:\\x ~\\x1f \\x1b[8m\\x7f\\x0d\n"), 1,
+      "ring: control bytes only; UTF-8, tab and backslash are text");
+    # ⛔ U+009B is ESC [ to a Linux console, and an agnos dump is read on those as well.
+    _emit(KLUG_LVL_ALL, "a\xc2\x9b2Jb\xc2\x80\xc2\x9f\n", KLUG_SRC_RING);
+    assert_eq(_sink_is("a\\xc2\\x9b2Jb\\xc2\\x80\\xc2\\x9f\n"), 1, "ring: UTF-8's own control characters");
+    var text = "\xc2\xa0 \xc3\x89 \xe2\x9b\x94 \x9b \xc2\xc2 \xc2\n";
+    _emit(KLUG_LVL_ALL, text, KLUG_SRC_RING);
+    assert_eq(_sink_is(text), 1, "ring: a byte of theirs in another character, or alone, is not one");
+    _emit(KLUG_LVL_ERR, "[E] \xc2\x9bm\xc2", KLUG_SRC_RING);
+    assert_eq(_sink_is("[E] \\xc2\\x9bm\xc2"), 1, "ring: half a character at the end is left alone");
+    _wr_reset(1);
+    klug_emit(KLUG_LVL_ERR, "[E] \xc2\x9b", 5, KLUG_SRC_RING, &_fake_writer, KLUG_WR_LINUX);
+    assert_eq(_wr_sunk, 5, "ring: ... and what is behind the log is not looked at");
+    _emit(KLUG_LVL_ERR, "[E] \x1b[2J\n", KLUG_SRC_RING);
+    assert_eq(_sink_is("[E] \\x1b[2J\n"), 1, "ring: under a filter too");
+    var rec = "6,1,1,-;a\x1b\\x5c\n";
+    _emit(KLUG_LVL_ALL, rec, KLUG_SRC_KMSG);
+    assert_eq(_sink_is(rec), 1, "/dev/kmsg: the kernel has done it, so nothing is touched");
+    _emit(KLUG_LVL_ALL, "<6>clean\n<6>log\n", KLUG_SRC_SYSLOG);
+    assert_eq(_wr_calls, 1, "a clean log is still one write");
+    return 0;
+}
+
+# A writer for output bigger than the sink: it checks that `a` + ESC × n arrives as `a` + \x1b × n.
+var _esc_seen = 0;
+var _esc_calls = 0;
+var _esc_max = 0;
+var _esc_bad = 0;
+
+fn _esc_writer(p, len): i64 {
+    var i = 0;
+    while (i < len) {
+        var want = 97;                                  # 'a'
+        if (_esc_seen > 0) { want = load8("\\x1b" + ((_esc_seen - 1) & 3)); }
+        if (load8(p + i) != want) { _esc_bad = 1; }
+        _esc_seen = _esc_seen + 1;
+        i = i + 1;
+    }
+    _esc_calls = _esc_calls + 1;
+    if (len > _esc_max) { _esc_max = len; }
+    return len;
+}
+
+fn _esc_fail(p, len): i64 {
+    _esc_calls = _esc_calls + 1;
+    return 0 - 28;
+}
+
+fn test_put_builds_escapes_in_big_writes() {
+    # 4,096 escapes are 16 KB of output. Each write of `klug > /f.txt` on agnos is a disk
+    # read-modify-write, so they go out 8 KB at a time, and never past the end of klug_out.
+    var log[4097];
+    memset(&log, 27, 4097);
+    store8(&log, 97);
+    _esc_seen = 0; _esc_calls = 0; _esc_max = 0; _esc_bad = 0;
+    assert_eq(klug_put(&_esc_writer, KLUG_WR_LINUX, KLUG_SRC_RING, &log, 4097), 0, "a stretch of escapes -> 0");
+    assert_eq(_esc_seen, 1 + 4096 * 4, "every byte, four for each escape");
+    assert_eq(_esc_bad, 0, "in order, across the writes");
+    assert_eq(_esc_calls, 3, "8189 + 8192 + 4 bytes");
+    assert_eq(_esc_max, KLUG_OUT_WORDS * 8, "the buffer is filled to its end and no further");
+    var clean[9000];
+    memset(&clean, 97, 9000);
+    _esc_seen = 0; _esc_calls = 0; _esc_max = 0;
+    klug_put(&_esc_writer, KLUG_WR_LINUX, KLUG_SRC_RING, &clean, 9000);
+    assert_eq(_esc_calls, 1, "a clean stretch is one write, however long: it never goes through the buffer");
+    assert_eq(_esc_max, 9000, "... of all of it");
+    _esc_calls = 0;
+    assert_eq(klug_put(&_esc_fail, KLUG_WR_LINUX, KLUG_SRC_RING, &log, 4097), 1, "a failed write -> 1");
+    assert_eq(_esc_calls, 1, "... and nothing is written after it");
+    # U+009B with the end of klug_out between its two bytes: 4 + 8181 + 4 bytes, and 4 do not fit.
+    memset(&clean, 97, 8184);
+    store8(&clean, 27);
+    store8(&clean + 8182, 0xc2);
+    store8(&clean + 8183, 0x9b);
+    _esc_seen = 0; _esc_calls = 0;
+    klug_put(&_esc_writer, KLUG_WR_LINUX, KLUG_SRC_RING, &clean, 8184);
+    assert_eq(_esc_calls, 2, "a character of two bytes is split by a full buffer");
+    assert_eq(_esc_seen, 4 + 8181 + 8, "and both halves are escaped");
+    return 0;
+}
+
+fn test_stdout_waits_for_room() {
+    # ⛔ A real pipe, O_NONBLOCK, with a reader slower than klug. Through 0.3.3 the first -EAGAIN
+    # ended the dump and the newest records were lost. 200,000 bytes is over three pipes' worth.
+    var fds[8];
+    sys_pipe(&fds);
+    var pid = sys_fork();
+    if (pid == 0) {
+        syscall(SYS_CLOSE, load32(&fds + 4));
+        var got = 0;
+        var chunk[4096];
+        var ts[16];
+        store64(&ts, 0); store64(&ts + 8, 20000000);    # 20 ms, so the pipe fills first
+        sys_nanosleep(&ts, 0);
+        var r = syscall(SYS_READ, load32(&fds), &chunk, 4096);
+        while (r > 0) { got = got + r; r = syscall(SYS_READ, load32(&fds), &chunk, 4096); }
+        if (got == 200000) { sys_exit_group(0); }
+        sys_exit_group(1);
+    }
+    var big = klug_map(200000);
+    fd_set_nonblocking(load32(&fds + 4));
+    var keep = sys_dup(1);
+    sys_dup2(load32(&fds + 4), 1);
+    var saved = KLUG_STALL_MAX;
+    KLUG_STALL_MAX = 2;                                 # a wait that does not wait runs out at once
+    var rc = klug_write_loop(&klug_stdout_write, KLUG_WR_LINUX, big, 200000);
+    KLUG_STALL_MAX = saved;
+    sys_dup2(keep, 1);
+    syscall(SYS_CLOSE, load32(&fds + 4));
+    var status = 0;
+    sys_waitpid(pid, &status, 0);
+    assert_eq(rc, 0, "a full non-blocking stdout is waited for");
+    assert_eq(status, 0, "and the reader got every byte");
+
+    # ⛔ A datagram or seqpacket socket refuses a write over its buffer, whole: no log at all.
+    var null = sys_open("/dev/null", 1, 0);
+    sys_dup2(null, 1);
+    var one = klug_stdout_write(big, 200000);
+    sys_dup2(keep, 1);
+    syscall(SYS_CLOSE, null);
+    assert_eq(one, KLUG_RING_BYTES, "one write is 64 KB at most, however much there is");
+
+    # The wait can fail (poll(2) refuses even one fd under RLIMIT_NOFILE 0). Then the -EAGAIN stands,
+    # which the loop stops on, and klug does not spin.
+    sys_pipe(&fds);
+    fd_set_nonblocking(load32(&fds + 4));
+    sys_dup2(load32(&fds + 4), 1);
+    while (syscall(SYS_WRITE, 1, big, 4096) > 0) { }
+    var lim[16];
+    var none[16];
+    sys_getrlimit(_RLIMIT_NOFILE, &lim);
+    store64(&none, 0);
+    store64(&none + 8, load64(&lim + 8));
+    syscall(_SYS_SETRLIMIT, _RLIMIT_NOFILE, &none);
+    var r2 = klug_stdout_write(big, 4096);
+    syscall(_SYS_SETRLIMIT, _RLIMIT_NOFILE, &lim);
+    sys_dup2(keep, 1);
+    syscall(SYS_CLOSE, keep);
+    syscall(SYS_CLOSE, load32(&fds));
+    syscall(SYS_CLOSE, load32(&fds + 4));
+    assert_eq(r2, KLUG_EAGAIN, "a wait that fails hands the -EAGAIN on");
+    return 0;
+}
+
+fn test_a_note_waits_for_room_but_not_for_ever() {
+    # A terminal klug shares is one open file: when it is non-blocking, fd 2 is too, and the dump
+    # has just filled it. The note is what says that the dump is not whole.
+    var fds[8];
+    sys_pipe(&fds);
+    fd_set_nonblocking(load32(&fds + 4));
+    var fill[4096];
+    memset(&fill, 97, 4096);
+    while (syscall(SYS_WRITE, load32(&fds + 4), &fill, 4096) > 0) { }
+    var pid = sys_fork();
+    if (pid == 0) {                                     # reads it all, after 20 ms; the note ends in '!'
+        syscall(SYS_CLOSE, load32(&fds + 4));
+        var chunk[4096];
+        var ts[16];
+        store64(&ts, 0); store64(&ts + 8, 20000000);
+        sys_nanosleep(&ts, 0);
+        var last = 0;
+        var before = 0;
+        var r = syscall(SYS_READ, load32(&fds), &chunk, 4096);
+        while (r > 0) {
+            if (r > 1) { before = load8(&chunk + r - 2); }
+            else { before = last; }
+            last = load8(&chunk + r - 1);
+            r = syscall(SYS_READ, load32(&fds), &chunk, 4096);
+        }
+        if (before == 33 && last == 10) { sys_exit_group(0); }
+        sys_exit_group(1);
+    }
+    var keep = sys_dup(2);
+    sys_dup2(load32(&fds + 4), 2);
+    klug_err_line("a note!");
+    sys_dup2(keep, 2);
+    syscall(SYS_CLOSE, load32(&fds + 4));
+    syscall(SYS_CLOSE, load32(&fds));
+    var status = 0;
+    sys_waitpid(pid, &status, 0);
+    assert_eq(status, 0, "a full stderr is waited for, and the note arrives whole");
+    assert_eq(klug_err_ms, 1000, "for up to a second");
+
+    sys_pipe(&fds);                                     # and now one that nobody reads
+    fd_set_nonblocking(load32(&fds + 4));
+    while (syscall(SYS_WRITE, load32(&fds + 4), &fill, 4096) > 0) { }
+    sys_dup2(load32(&fds + 4), 2);
+    klug_err_ms = 1;
+    klug_err_line("a note");
+    sys_dup2(keep, 2);
+    assert_eq(klug_err_ms, 0, "a stderr that takes nothing is not waited for again");
+    assert_eq(_ready_on(load32(&fds + 4)), 0, "a full pipe is not ready for a note");
+    syscall(SYS_CLOSE, load32(&fds));
+    assert_eq(_ready_on(load32(&fds + 4)), 0, "nor is one whose reader is gone: writing to it kills");
+    syscall(SYS_CLOSE, load32(&fds + 4));
+    assert_eq(_ready_on(load32(&fds + 4)), 0, "nor a closed one");
+    sys_pipe(&fds);
+    assert_eq(_ready_on(load32(&fds + 4)), 1, "an empty pipe is ready");
+    syscall(SYS_CLOSE, load32(&fds));
+    assert_eq(_ready_on(load32(&fds + 4)), 0, "but not without a reader, whatever room it has");
+    syscall(SYS_CLOSE, load32(&fds + 4));
+    syscall(SYS_CLOSE, keep);
+    klug_err_ms = 1000;
+    return 0;
+}
+
+# klug_err_ready with `fd` as fd 2.
+fn _ready_on(fd): i64 {
+    var keep = sys_dup(2);
+    if (sys_dup2(fd, 2) < 0) { syscall(SYS_CLOSE, 2); }
+    var r = klug_err_ready();
+    sys_dup2(keep, 2);
+    syscall(SYS_CLOSE, keep);
+    return r;
+}
+
+fn test_usage_says_when_it_could_not_be_written() {
+    _wr_reset(0); _wr_strict = 0;
+    _err_on();
+    var rc = klug_usage(&_fake_writer, KLUG_WR_LINUX);
+    assert_eq(_err_off(), 0, "--help: nothing on stderr");
+    assert_eq(rc, 0, "--help -> 0");
+    assert(_wr_sunk > 400, "--help is on stdout");
+    assert_eq(load8(&_wr_sink + _wr_sunk - 1), 10, "... down to its last line");
+    _wr_reset(0); _wr_strict = 0; _wr_always(0 - 28);
+    _err_on();
+    rc = klug_usage(&_fake_writer, KLUG_WR_LINUX);
+    _err_off();
+    assert_eq(rc, 1, "--help on a full disk -> 1");
+    assert_eq(_err_has("stdout write failed"), 1, "... and stderr says why");
+    assert_eq(_wr_calls, 1, "... once, without trying the rest");
+    _wr_reset(0); _wr_strict = 0; _wr_push(1024); _wr_push(0 - 28);
+    _err_on();
+    rc = klug_usage(&_fake_writer, KLUG_WR_LINUX);
+    _err_off();
+    assert_eq(rc, 1, "--help cut short -> 1");
+    return 0;
+}
+
+fn test_a_program_cannot_pass_for_the_lens() {
+    # `klug -w` on a kernel that tags nothing must say that the filter means nothing. A program's own
+    # "[I] ready" used to silence that. Once the log shows the kernel's uptime field, only a tag
+    # behind it is the kernel's.
+    _err_on();
+    _emit(KLUG_LVL_WARN, "[    1.000000] nvme: up\n[I] daemon ready\n", KLUG_SRC_RING);
+    _err_off();
+    assert_eq(_err_has("starts with a severity tag of the kernel's"), 1, "a program's tag after a kernel line");
+    _err_on();
+    _emit(KLUG_LVL_WARN, "[I] daemon ready\n[    1.000000] nvme: up\n", KLUG_SRC_RING);
+    _err_off();
+    assert_eq(_err_has("NOT"), 1, "... or before it");
+    _err_on();
+    _emit(KLUG_LVL_WARN, "[I] x\n[    1.000000] [I] nvme: up\n[    2.000000] y\n", KLUG_SRC_RING);
+    assert_eq(_err_off(), 0, "the kernel's own tag is a lens: silence means no warnings");
+    _err_on();
+    _emit(KLUG_LVL_WARN, "[I] nvme: up\nplain\n", KLUG_SRC_RING);
+    assert_eq(_err_off(), 0, "no uptime field anywhere (before agnos 1.56.58): a bare tag is the kernel's");
+    # What is printed does not change: too much, never too little.
+    _err_on();
+    _emit(KLUG_LVL_ERR, "[    1.000000] nvme: up\n[E] from a program\n", KLUG_SRC_RING);
+    _err_off();
+    assert_eq(_sink_is("[E] from a program\n"), 1, "a bare [E] is still printed");
+    return 0;
+}
+
+fn test_stderr_says_what_the_exit_code_cannot() {
+    # Each message where it is due, and silence where it is not: a warning on every healthy dump
+    # would be as bad as none.
+    _err_on(); _emit(KLUG_LVL_ERR, "[I] x\n", KLUG_SRC_RING);
+    assert_eq(_err_off(), 0, "tags seen, nothing selected: silent");
+    _err_on(); _emit(KLUG_LVL_ALL, "plain\n", KLUG_SRC_RING);
+    assert_eq(_err_off(), 0, "a bare dump: silent");
+    _err_on(); _emit(KLUG_LVL_ERR, "", KLUG_SRC_RING);
+    assert_eq(_err_off(), 0, "an empty log: silent");
+    _err_on(); _emit(KLUG_LVL_ERR, "plain\n", KLUG_SRC_RING); _err_off();
+    assert_eq(_err_has("starts with a severity tag of the kernel's"), 1, "no lens: said");
+    assert_eq(_err_has("no warnings: use `klug | grep -i panic`"), 1, "... and what to do instead");
+    _rd_reset(); _rd_push("6,1,10,-;a01\n");
+    _err_on(); _drain(KLUG_LVL_ALL);
+    assert_eq(_err_off(), 0, "a clean drain: silent");
+    _rd_reset(); _rd_push("6,1,10,-;a01\n");
+    _err_on(); _drain(KLUG_LVL_WARN);
+    assert_eq(_err_off(), 0, "a clean drain that selects nothing: silent");
+    _rd_reset(); _rd_push("xx\n");
+    _err_on(); _drain(KLUG_LVL_WARN); _err_off();
+    assert_eq(_err_has("starts with a severity tag of the kernel's"), 1, "a drain with no tags: said");
+    _rd_reset();                                        # five records fill the first batch
+    _rd_push("6,1,10,-;a01\n"); _rd_push("6,1,10,-;a02\n"); _rd_push("6,1,10,-;a03\n");
+    _rd_push("6,1,10,-;a04\n"); _rd_push("6,1,10,-;a05\n"); _rd_push("garbage\n");
+    _err_on(); _drain(KLUG_LVL_WARN);
+    assert_eq(_err_off(), 0, "tags in the first batch only: silent");
+    _rd_reset(); _rd_push("6,1,10,-;a01\n"); _rd_push(KLUG_EPIPE);
+    _err_on(); _drain(KLUG_LVL_ALL); _err_off();
+    assert_eq(_err_has("overwrote /dev/kmsg records"), 1, "a gap: said");
+    assert_eq(_err_has("the dump has a GAP"), 1, "... and what it means");
+    _rd_reset(); _rd_push("6,1,10,-;a01\n"); _rd_push(0 - 5);
+    _err_on(); _drain(KLUG_LVL_ALL); _err_off();
+    assert_eq(_err_has("read failed — the dump is INCOMPLETE"), 1, "a failed read: said");
+    _wr_reset(0); _wr_strict = 0; _wr_push(0 - 28);
+    _err_on(); klug_emit(KLUG_LVL_ALL, "a\n", 2, KLUG_SRC_RING, &_fake_writer, KLUG_WR_LINUX); _err_off();
+    assert_eq(_err_has("stdout write failed — the dump is INCOMPLETE\n"), 1, "a failed write: said");
+    klug_stack_args = 0;
+    _sp0_off(); _err_on(); _fds_off(); klug_args_pick(0); _fds_on(); _err_off(); _sp0_on();
+    assert_eq(_err_has("any flags are NOT applied"), 1, "lost flags: said");
+    assert_eq(_err_has("dumping the whole log instead"), 1, "... and what happens instead");
     return 0;
 }
 
@@ -824,6 +1605,8 @@ fn test_emit_lines_counts_tags_and_reports_failure() {
     var log = "[W] a\nplain\n[E] b\n[I] c\n";
     assert_eq(klug_emit_lines(KLUG_LVL_WARN, log, strlen(log), KLUG_SRC_RING, &_fake_writer, KLUG_WR_LINUX), 3,
       "-w: three tagged lines counted ([W], [E], [I])");
+    assert_eq(klug_emit_lines(KLUG_LVL_WARN, "x\n[E] y", 7, KLUG_SRC_RING, &_fake_writer, KLUG_WR_LINUX), 1,
+      "-w: an unterminated last line counts");
     _wr_reset(0); _wr_strict = 0;
     assert_eq(klug_emit_lines(KLUG_LVL_ALL, log, strlen(log), KLUG_SRC_RING, &_fake_writer, KLUG_WR_LINUX), 0,
       "bare dump: the fast path does not count");
@@ -902,17 +1685,6 @@ fn test_stack_args_refuse_what_is_not_a_stack() {
     return 0;
 }
 
-fn test_stack_args_walk_is_bounded() {
-    var keep = KLUG_ARGV_MAX;
-    var sp = _st_args3("klug", "-e", "-w");
-    KLUG_ARGV_MAX = 3;
-    assert_eq(klug_stack_argc(sp), 3, "exactly the bound is a stack");
-    KLUG_ARGV_MAX = 2;
-    assert_eq(klug_stack_argc(sp), 0 - 1, "past the bound is step 3, not a long walk");
-    KLUG_ARGV_MAX = keep;
-    return 0;
-}
-
 fn test_args_lost_table() {
     assert_eq(klug_args_lost(0 - 2, 0), 1, "ENOENT: no /proc");
     assert_eq(klug_args_lost(0 - 13, 0), 1, "EACCES: /proc refused");
@@ -934,6 +1706,11 @@ fn test_args_pick_reads_the_flags_off_the_stack() {
     assert(streq(klug_argv(1), "-e") == 1, "klug_argv(1) reads the stack");
     assert(streq(klug_argv(2), "--warn") == 1, "klug_argv(2) reads the stack");
     klug_stack_args = 0;
+    _st_word(0, 0);
+    _st_word(1, 0);
+    assert_eq(klug_args_pick(sp), 0, "an empty argv is a command line");
+    assert_eq(klug_stack_args, sp, "... read in place");
+    klug_stack_args = 0;
     return 0;
 }
 
@@ -950,69 +1727,10 @@ fn test_args_pick_falls_back_to_lib_args() {
     return 0;
 }
 
-# A fake frame chain: each frame's first word is the saved rbp of the one that called it.
-var _fr[8];
-
-fn test_frame_walk_ends_at_the_outermost_frame() {
-    assert_eq(klug_frame_walk(0), 0, "no frame");
-    store64(&_fr, 0);
-    assert_eq(klug_frame_walk(&_fr), &_fr + 16, "one frame: its caller's sp is rbp+16");
-    store64(&_fr, &_fr + 16);
-    store64(&_fr + 16, &_fr + 32);
-    store64(&_fr + 32, 0);
-    assert_eq(klug_frame_walk(&_fr), &_fr + 48, "three frames: the outermost one's caller");
-    return 0;
-}
-
-fn test_frame_walk_refuses_a_broken_chain() {
-    store64(&_fr, &_fr);
-    assert_eq(klug_frame_walk(&_fr), 0, "a frame that saved itself");
-    store64(&_fr + 16, &_fr);
-    assert_eq(klug_frame_walk(&_fr + 16), 0, "a chain that runs down the stack");
-    store64(&_fr, 0);
-    assert_eq(klug_frame_walk(&_fr + 16), 0, "a chain that runs down the stack to a clean end");
-    return 0;
-}
-
-# klug_frame must name its CALLER's frame, which is above this fn's locals and still live. Its
-# own frame is below them and gone by the time it returns, so a walk from there reads popped
-# stack. That read usually still works, which is why it needs its own row.
-fn test_frame_is_the_callers_and_still_live() {
-    var local = 0;
-    var here = &local;
-    assert(klug_frame() > here, "klug_frame names the caller's frame");
-    return 0;
-}
-
-fn test_frame_walk_is_bounded() {
-    var keep = KLUG_FRAME_MAX;
-    store64(&_fr, &_fr + 16);
-    store64(&_fr + 16, &_fr + 32);
-    store64(&_fr + 32, 0);
-    KLUG_FRAME_MAX = 2;
-    assert_eq(klug_frame_walk(&_fr), &_fr + 48, "exactly the bound is a chain");
-    KLUG_FRAME_MAX = 1;
-    assert_eq(klug_frame_walk(&_fr), 0, "past the bound is step 3, not a long walk");
-    KLUG_FRAME_MAX = keep;
-    return 0;
-}
-
-fn test_frame_walk_will_not_chase_a_wild_rbp() {
-    var keep = KLUG_FRAME_SPAN;
-    store64(&_fr, &_fr + 16);
-    store64(&_fr + 16, 0);
-    KLUG_FRAME_SPAN = 16;
-    assert_eq(klug_frame_walk(&_fr), &_fr + 32, "exactly the span is a frame");
-    KLUG_FRAME_SPAN = 15;
-    assert_eq(klug_frame_walk(&_fr), 0, "past the span is not a frame");
-    KLUG_FRAME_SPAN = keep;
-    return 0;
-}
-
 # Since cyrius 6.7.21 args_init reads the initial stack, through the `_args_sp0` the compiler parks
 # at entry, and opens /proc/self/cmdline only where that is 0. Zeroing it is upstream's own way to
 # drive the /proc read. The rows below need that read: it is the kernel's answer by another road,
-# so it can check klug's stack walk, and it can really fail. Paired, like _fds_off / _fds_on.
+# so it can check the stack klug reads, and it can really fail. Paired, like _fds_off / _fds_on.
 var _sp0_keep = 0;
 
 fn _sp0_off(): i64 {
@@ -1027,9 +1745,8 @@ fn _sp0_on(): i64 {
     return 0;
 }
 
-# ⛔ NOT A FAKE: this is this process's own stack. klug_init_sp leans on the compiler's layout
-# (top-level never moves rsp, every fn keeps an rbp frame), so this is what catches a compiler
-# that changes it. The fallback itself would only land on step 3, losing the flags quietly.
+# ⛔ NOT A FAKE: this is this process's own stack, where the compiler parked it. klug reads that
+# address on trust, so this is what catches a compiler that parks something else.
 fn test_init_stack_is_the_kernels() {
     klug_stack_args = 0;
     _sp0_off();
@@ -1037,10 +1754,9 @@ fn test_init_stack_is_the_kernels() {
     _sp0_on();
     assert(rc > 0, "harness: lib/args.cyr reads /proc/self/cmdline here");
     assert(argc() >= 1, "harness: at least argv[0]");
-    var sp = klug_init_sp();
-    assert_eq(sp, _args_sp0, "the frame walk lands where the compiler parked the stack");
+    var sp = _args_sp0;
     var n = klug_stack_argc(sp);
-    assert_eq(n, argc(), "the frame walk lands on the kernel's argc");
+    assert_eq(n, argc(), "the parked stack holds the kernel's argc");
     var i = 0;
     while (i < n) {
         assert(streq(load64(sp + 8 + i * 8), argv(i)) == 1, "the kernel's argv[i] is /proc's");
@@ -1075,6 +1791,7 @@ fn _fds_on(): i64 {
 
 fn test_args_open_takes_the_stack_first() {
     klug_stack_args = 0;
+    args_init();                                        # argc() and argv() answer 0 until it has run
     assert_eq(klug_args_open(), 0, "klug has its command line");
     assert(klug_stack_args != 0, "the stack comes first: it takes no heap, no fd and no /proc");
     assert_eq(klug_argc(), argc(), "the stack's argc is /proc's");
@@ -1090,9 +1807,9 @@ fn test_args_open_needs_no_fd() {
     var ac = argc();
     _fds_off();
     var rc = args_init();
+    _sp0_on();
     var r = klug_args_open();
     _fds_on();
-    _sp0_on();
     assert_eq(rc, 0 - 24, "harness: args_init really fails, -EMFILE");
     assert_eq(r, 0, "klug still has its command line");
     assert(klug_stack_args != 0, "the command line came off the initial stack");
@@ -1123,11 +1840,12 @@ var _sl_err = 0;            # nonzero: what READ_ALL answers instead
 var _sl_reads = 0;
 var _sl_into = 0;           # where the last READ_ALL was pointed
 var _sl_offer = 0;          # and how much it was offered
+var _sl_most = 0;           # nonzero: READ_ALL refuses a longer offer, -EINVAL
 var _sl_buf[32];            # 256 B: klug_buf's stand-in
 
 fn _sl_reset(log, size): i64 {
     _sl_log = log; _sl_len = strlen(log); _sl_size = size; _sl_err = 0;
-    _sl_reads = 0; _sl_into = 0; _sl_offer = 0;
+    _sl_reads = 0; _sl_into = 0; _sl_offer = 0; _sl_most = 0;
     _wr_reset(0);
     _wr_strict = 0;
     return 0;
@@ -1140,6 +1858,9 @@ fn _fake_syslog(cmd, p, len): i64 {
     _sl_offer = len;
     if (cmd != KLUG_SYSLOG_READ_ALL) { return 0 - 22; }
     if (_sl_err != 0) { return _sl_err; }
+    if (_sl_most > 0) {
+        if (len > _sl_most) { return 0 - 22; }
+    }
     var skip = 0;
     while (_sl_len - skip > len) {
         while (load8(_sl_log + skip) != 10) { skip = skip + 1; }
@@ -1169,11 +1890,11 @@ fn _sl_big_log(): i64 {
 }
 
 fn _slevel(s): i64 {
-    return klug_level_of(s, strlen(s), KLUG_SRC_SYSLOG);
+    return _src_level(s, KLUG_SRC_SYSLOG);
 }
 
 fn _stagged(s): i64 {
-    return klug_has_level_tag(s, strlen(s), KLUG_SRC_SYSLOG);
+    return _src_tagged(s, KLUG_SRC_SYSLOG);
 }
 
 fn _spri(s): i64 {
@@ -1216,6 +1937,10 @@ fn test_syslog_not_a_record_is_untagged() {
     assert_eq(_spri("3,1,2,-;x\n"), 0 - 1, "a /dev/kmsg record is not a syslog line");
     assert_eq(_spri("<1234567890>x\n"), KLUG_LVL_ERR, "ten digits is a priority (..890 & 7 = 2)");
     assert_eq(_spri("<12345678901>x\n"), 0 - 1, "an eleventh is not");
+    assert_eq(_spri("<3:>x\n"), 0 - 1, "':' is past '9'");
+    assert_eq(_spri("<3/>x\n"), 0 - 1, "'/' is before '0'");
+    assert_eq(klug_syslog_pri_level("<3>", 2), 0 - 1, "a '>' past the end is not read");
+    assert_eq(klug_syslog_pri_level("<30>", 3), 0 - 1, "... nor behind a line long enough to hold one");
     assert_eq(_slevel("plain line\n"), KLUG_LVL_ALL, "not a record -> ALL");
     assert_eq(_stagged("plain line\n"), 0, "not a record -> untagged");
     assert_eq(_stagged("<6>[    1.000000] info\n"), 1, "an info line is tagged, at level 0");
@@ -1224,12 +1949,10 @@ fn test_syslog_not_a_record_is_untagged() {
 
 fn test_syslog_lens_is_its_own_source() {
     var line = "<3>[    1.000000] x\n";
-    assert_eq(klug_level_of(line, strlen(line), KLUG_SRC_RING), KLUG_LVL_ALL, "not a ring line");
-    assert_eq(klug_level_of(line, strlen(line), KLUG_SRC_KMSG), KLUG_LVL_ALL, "not a /dev/kmsg record");
-    var rec = "3,1,2,-;x\n";
-    assert_eq(klug_level_of(rec, strlen(rec), KLUG_SRC_SYSLOG), KLUG_LVL_ALL, "a record is not a line");
-    var more = " SUBSYSTEM=block\n";
-    assert_eq(klug_line_level(more, strlen(more), KLUG_SRC_SYSLOG, KLUG_LVL_ERR), KLUG_LVL_ALL,
+    assert_eq(_tagged(line), 0, "not a ring line");
+    assert_eq(_ktagged(line), 0, "not a /dev/kmsg record");
+    assert_eq(_stagged("3,1,2,-;x\n"), 0, "a record is not a line");
+    assert_eq(klug_line_level(" SUBSYSTEM=block\n", 0 - 1, KLUG_SRC_SYSLOG, KLUG_LVL_ERR), KLUG_LVL_ALL,
       "syslog(2) text has no continuations to inherit");
     return 0;
 }
@@ -1250,7 +1973,7 @@ fn test_emit_syslog_is_the_priority_lens() {
 
 fn test_syslog_dump_a_log_that_fits() {
     var log = "<6>[    1.000000] boot ok\n<3>[    2.000000] disk error\n";
-    _sl_reset(log, 64);
+    _sl_reset(log, 7);                  # 7 * KLUG_SYSLOG_GROWTH is 252, just inside the 256
     assert_eq(_sl_dump(KLUG_LVL_ALL), 0, "a dump -> 0");
     assert_eq(_sink_is(log), 1, "the whole log, as the kernel rendered it");
     assert_eq(_sl_into, &_sl_buf, "a ring that fits stays in the static buffer");
@@ -1273,15 +1996,112 @@ fn test_syslog_dump_reads_a_log_bigger_than_the_buffer() {
     assert_eq(_sl_dump(KLUG_LVL_ALL), 0, "a dump -> 0");
     assert_eq(_sink_is(log), 1, "the whole log, oldest line included");
     assert(_sl_into != &_sl_buf, "read into a mapping");
-    assert_eq(_sl_offer, 1024, "twice the ring, for the prefixes it gains");
+    assert_eq(_sl_offer, 512 * 36, "36 times the ring: a newline can gain a 35-byte prefix");
     return 0;
+}
+
+fn test_syslog_dump_stays_inside_an_int() {
+    # syslog(2)'s length is a C int. On a 1 GB ring an unclamped one is negative to the kernel, and
+    # klug said there was no log.
+    var log = _sl_big_log();
+    _sl_reset(log, 1 << 30);
+    _sl_most = 0x7FFFFFFF;
+    assert_eq(_sl_dump(KLUG_LVL_ALL), 0, "a 1 GB ring -> 0");
+    assert_eq(_sl_reads, 1, "the first offer is one the kernel takes");
+    assert_eq(_sink_is(log), 1, "the whole log");
+    return 0;
+}
+
+fn test_syslog_dump_tries_the_buffer_when_the_mapping_is_no_use() {
+    var log = "<3>[    2.000000] disk error\n";
+    _sl_reset(log, 512);
+    _sl_most = 256;                     # READ_ALL refuses the mapping's 18 KB
+    assert_eq(_sl_dump(KLUG_LVL_ALL), 0, "refused, then read -> 0");
+    assert_eq(_sl_reads, 2, "a second read, once");
+    assert_eq(_sl_into, &_sl_buf, "into the static buffer");
+    assert_eq(_sink_is(log), 1, "the log");
+    return 0;
+}
+
+# Was anything on stderr when the dump's first byte was written?
+var _sl_early = 0;
+
+fn _early_writer(p, len): i64 {
+    if (fd_wait_ready(load32(&_err_pipe), 0, 0) == 1) { _sl_early = 1; }
+    return len;
+}
+
+# Had a note been tried, and got nowhere, when the dump's first byte was written?
+var _sl_tried = 0;
+
+fn _tried_writer(p, len): i64 {
+    if (klug_err_ms != 5) { _sl_tried = 1; }
+    return len;
+}
+
+fn test_syslog_dump_talks_first_when_it_can() {
+    # `klug | head` ends klug in the middle of the dump, so a note after it is never written.
+    _sl_reset("<3>[    2.000000] disk error\n", 512);
+    _sl_early = 0;
+    _err_on();
+    klug_syslog_dump(&_fake_syslog, KLUG_LVL_ALL, &_sl_buf, 256, &_early_writer, KLUG_WR_LINUX);
+    _err_off();
+    assert_eq(_sl_early, 1, "a healthy stderr: the note comes first");
+    assert_eq(_err_has("syslog(2)'s view of it"), 1, "it says what the dump is");
+    assert_eq(_err_has("dmesg --clear"), 1, "... and what that leaves out");
+    assert_eq(_err_has("NEWEST part"), 0, "room to spare: nothing is said to be missing");
+    assert_eq(_err_has("EMPTY"), 0, "nor is a log with a line in it called empty");
+    _sl_reset("", 512);
+    _err_on();
+    assert_eq(_sl_dump(KLUG_LVL_ALL), 0, "a syslog(2) with nothing to show -> 0");
+    _err_off();
+    assert_eq(_err_has("that view is EMPTY"), 1, "but stderr says so: it may just have been cleared");
+    _sl_reset("<3>[    2.000000] disk error\n", 512);
+    # A stderr whose reader has gone kills klug, and one nobody drains holds it for ever. The log is
+    # in hand by then, so it goes out first.
+    var fill[4096];
+    memset(&fill, 97, 4096);
+    _err_on();
+    fd_set_nonblocking(2);
+    while (syscall(SYS_WRITE, 2, &fill, 4096) > 0) { }
+    klug_err_ms = 5;                                    # a note that gets nowhere makes this 0
+    _sl_tried = 0;
+    klug_syslog_dump(&_fake_syslog, KLUG_LVL_ALL, &_sl_buf, 256, &_tried_writer, KLUG_WR_LINUX);
+    var after = klug_err_ms;
+    klug_err_ms = 1000;
+    _err_off();
+    assert_eq(_sl_tried, 0, "a full stderr: the dump comes first");
+    assert_eq(after, 0, "... and the note is still tried after it");
+    return 0;
+}
+
+# Refuse this process any new memory, so that a mapping REALLY fails, and give it back.
+var _RLIMIT_AS = 9;
+var _as_soft = 0;
+
+fn _mem_off(): i64 {
+    sys_getrlimit(_RLIMIT_AS, &_rl);
+    _as_soft = load64(&_rl);
+    store64(&_rl, 0);
+    return syscall(_SYS_SETRLIMIT, _RLIMIT_AS, &_rl);
+}
+
+fn _mem_on(): i64 {
+    store64(&_rl, _as_soft);
+    return syscall(_SYS_SETRLIMIT, _RLIMIT_AS, &_rl);
 }
 
 fn test_syslog_dump_survives_a_refused_mapping() {
     var log = _sl_big_log();
     assert_eq(strlen(log), 267, "harness: the log is bigger than the 256 B buffer");
-    _sl_reset(log, 1 << 46);            # twice this cannot be mapped
-    assert_eq(_sl_dump(KLUG_LVL_ALL), 0, "no mapping is not a failure");
+    _sl_reset(log, 512);
+    _err_on();
+    assert_eq(_mem_off(), 0, "harness: refuse this process any new memory");
+    var rc = _sl_dump(KLUG_LVL_ALL);
+    _mem_on();
+    _err_off();
+    assert_eq(rc, 0, "no mapping is not a failure");
+    assert_eq(_err_has("NEWEST part"), 1, "stderr says some may be missing");
     assert_eq(_sl_into, &_sl_buf, "it falls back on the static buffer");
     assert_eq(_sl_offer, 256, "and offers what that holds");
     assert_eq(_wr_sunk, 178, "what fit: two of the three lines");
@@ -1309,6 +2129,9 @@ fn test_syslog_dump_reports_a_refusal_with_nothing_written() {
 fn test_syslog_dump_an_empty_log_and_a_failed_write() {
     _sl_reset("", 64);
     assert_eq(_sl_dump(KLUG_LVL_ALL), 0, "an empty log -> 0");
+    _sl_reset("", 64);
+    _sl_most = 256;
+    assert_eq(_sl_dump(KLUG_LVL_ALL), 0, "... also when only the static buffer was taken");
     assert_eq(_wr_calls, 0, "nothing to write");
     _sl_reset("<3>[    2.000000] disk error\n", 64);
     _wr_always(0 - 32);
@@ -1317,10 +2140,52 @@ fn test_syslog_dump_an_empty_log_and_a_failed_write() {
 }
 
 fn test_syslog_cut_sees_a_read_that_ran_out_of_room() {
-    assert_eq(klug_syslog_cut(65536, 65536), 1, "a full buffer may have left records behind");
-    assert_eq(klug_syslog_cut(65536, 65536 - KLUG_KMSG_REC_MAX + 1), 1, "within one record of full");
-    assert_eq(klug_syslog_cut(65536, 65536 - KLUG_KMSG_REC_MAX), 0, "room for one more record");
-    assert_eq(klug_syslog_cut(262144, 1000), 0, "a mapping with room to spare");
+    assert_eq(klug_syslog_cut(0 - 36, 65536, 65536), 1, "a full buffer may have left records behind");
+    assert_eq(klug_syslog_cut(0 - 36, 65536, 65536 - KLUG_KMSG_REC_MAX + 1), 1, "within one record of full");
+    assert_eq(klug_syslog_cut(0 - 36, 65536, 65536 - KLUG_KMSG_REC_MAX), 0, "room for one more record");
+    assert_eq(klug_syslog_cut(262144, 262144, 1000), 0, "all the room it asked for");
+    # The kernel leaves records out by an estimate, so a read that came back nearly empty is no proof.
+    assert_eq(klug_syslog_cut(262145, 262144, 1000), 1, "a byte less than it asked for");
+    return 0;
+}
+
+fn test_syslog_production_constants() {
+    # 4 is READ_CLEAR, which would wipe the log for every later reader.
+    assert_eq(KLUG_SYSLOG_READ_ALL, 3, "SYSLOG_ACTION_READ_ALL");
+    assert_eq(KLUG_SYSLOG_SIZE_BUFFER, 10, "SYSLOG_ACTION_SIZE_BUFFER");
+    #ifndef CYRIUS_ARCH_AARCH64
+    assert_eq(KLUG_SYS_SYSLOG, 103, "x86_64's syslog(2)");
+    #endif
+    #ifdef CYRIUS_ARCH_AARCH64
+    assert_eq(KLUG_SYS_SYSLOG, 116, "aarch64's syslog(2)");
+    #endif
+    return 0;
+}
+
+fn test_klug_room_takes_what_the_box_gives() {
+    var p, c = klug_room(4096, &_sl_buf, 256);
+    assert(p != &_sl_buf, "a mapping when there is memory");
+    assert_eq(c, 4096, "of the size it asked for");
+    p, c = klug_room(256, &_sl_buf, 256);
+    assert_eq(p, &_sl_buf, "the buffer when that is big enough");
+    assert_eq(c, 256, "and its size");
+    p, c = klug_room(0 - 10, &_sl_buf, 256);
+    assert_eq(p, &_sl_buf, "the buffer when the size is not known");
+    p, c = klug_room(1 << 50, &_sl_buf, 256);
+    assert(p != &_sl_buf, "more than there is: halved until it is granted");
+    assert(c < 1 << 50, "... which is less than it asked for");
+    store8(p + c - 1, 7);
+    assert_eq(load8(p + c - 1), 7, "... and all of it is there");
+    syscall(SYS_MUNMAP, p, c);
+    assert_eq(klug_map(c * 2), 0, "... and no further: twice that is refused");
+    p, c = klug_room(1 << 49, &_sl_buf, 256);
+    syscall(SYS_MUNMAP, p, c);
+    assert_eq(klug_map(c * 2), 0, "... from the next size down as well");
+    _mem_off();
+    p, c = klug_room(4096, &_sl_buf, 256);
+    _mem_on();
+    assert_eq(p, &_sl_buf, "no memory at all: the buffer");
+    assert_eq(c, 256, "and its size");
     return 0;
 }
 
@@ -1341,6 +2206,7 @@ fn main(): i64 {
     test_group("klug tag presence vs level");
     test_tag_presence_is_distinct_from_level();
     test_tag_recognizes_all_three_levels();
+    test_tag_is_the_kernels_four_bytes();
     test_group("klug lens sees through the agnos uptime prefix");
     test_lens_sees_through_the_uptime_prefix();
     test_unprefixed_lines_still_work();
@@ -1372,6 +2238,11 @@ fn main(): i64 {
     test_write_loop_agnos_stall_is_bounded();
     test_write_loop_agnos_stall_resets_on_progress();
     test_write_loop_production_constants();
+    test_group("klug stdout — a non-blocking one is waited for");
+    test_stdout_waits_for_room();
+    test_a_note_waits_for_room_but_not_for_ever();
+    test_group("klug --help");
+    test_usage_says_when_it_could_not_be_written();
     test_group("klug emit — the filter over a whole log");
     test_emit_unfiltered_is_one_write_of_everything();
     test_emit_kmsg_err_keeps_a_record_with_its_continuations();
@@ -1381,10 +2252,26 @@ fn main(): i64 {
     test_emit_nothing_selected_is_still_exit_zero();
     test_emit_write_failure_stops_and_reports_one();
     test_emit_lines_counts_tags_and_reports_failure();
+    test_emit_runs_at_the_edges_of_the_log();
+    test_emit_last_write_failing_is_a_failure();
+    test_group("klug emit — nothing in the log drives the terminal");
+    test_emit_escapes_what_a_terminal_would_obey();
+    test_put_builds_escapes_in_big_writes();
+    test_group("klug stderr — said when due, silent when not");
+    test_a_program_cannot_pass_for_the_lens();
+    test_stderr_says_what_the_exit_code_cannot();
     test_group("klug /dev/kmsg drain — the whole log, batch by batch");
     test_drain_dumps_a_log_bigger_than_the_buffer();
     test_drain_never_offers_less_than_a_record();
     test_drain_filters_across_batches();
+    test_drain_puts_back_a_lost_newline();
+    test_drain_reads_it_all_before_it_writes();
+    test_drain_ends_while_the_log_grows();
+    test_drain_doubts_an_end_it_cannot_check();
+    test_drain_does_not_believe_a_false_end();
+    test_kmsg_mark_is_at_the_end();
+    test_kmsg_seq();
+    test_drain_no_record_is_not_the_log();
     test_group("klug /dev/kmsg drain — end of log, gaps, retries, failures");
     test_drain_eagain_and_zero_end_the_log();
     test_drain_epipe_is_a_gap_not_the_end();
@@ -1396,20 +2283,14 @@ fn main(): i64 {
     test_group("klug command line — it runs, with or without /proc");
     test_stack_args_read_the_kernels_shape();
     test_stack_args_refuse_what_is_not_a_stack();
-    test_stack_args_walk_is_bounded();
     test_args_lost_table();
     test_args_pick_reads_the_flags_off_the_stack();
     test_args_pick_falls_back_to_lib_args();
-    test_frame_walk_ends_at_the_outermost_frame();
-    test_frame_walk_refuses_a_broken_chain();
-    test_frame_walk_is_bounded();
-    test_frame_walk_will_not_chase_a_wild_rbp();
-    test_frame_is_the_callers_and_still_live();
     test_init_stack_is_the_kernels();
     test_args_open_takes_the_stack_first();
     test_args_open_needs_no_fd();
     test_args_pick_never_refuses();
-    test_group("klug syslog(2) — when /dev/kmsg cannot be opened");
+    test_group("klug syslog(2) — when /dev/kmsg gives no log");
     test_syslog_priority_maps_to_level();
     test_syslog_facility_bits_are_ignored();
     test_syslog_not_a_record_is_untagged();
@@ -1418,14 +2299,20 @@ fn main(): i64 {
     test_syslog_dump_a_log_that_fits();
     test_syslog_dump_filters();
     test_syslog_dump_reads_a_log_bigger_than_the_buffer();
+    test_syslog_dump_stays_inside_an_int();
+    test_syslog_dump_tries_the_buffer_when_the_mapping_is_no_use();
+    test_syslog_dump_talks_first_when_it_can();
     test_syslog_dump_survives_a_refused_mapping();
     test_syslog_dump_survives_a_failed_size_call();
     test_syslog_dump_reports_a_refusal_with_nothing_written();
     test_syslog_dump_an_empty_log_and_a_failed_write();
     test_syslog_cut_sees_a_read_that_ran_out_of_room();
+    test_syslog_production_constants();
     test_klug_map_is_memory();
+    test_klug_room_takes_what_the_box_gives();
     return assert_summary();
 }
 
 var exit_code = main();
+if (exit_code > 1) { exit_code = 1; }                   # a count of 256 would exit 0
 syscall(SYS_EXIT, exit_code);

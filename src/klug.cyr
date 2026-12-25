@@ -29,40 +29,31 @@ var KLUG_LVL_ALL  = 0;   # show everything (default)
 var KLUG_LVL_WARN = 1;   # warnings + errors
 var KLUG_LVL_ERR  = 2;   # errors only
 
-# Which log the lens is reading. The two sources tag severity differently, so the lens is
-# TOLD which one it is looking at rather than guessing from the bytes — guessing would let a
-# ring-3 program's "3,foo" CSV line on agnos score as an alert. klug_dump picks the source
-# once, at build time; the tests pass both explicitly, which is what makes the agnos rule
-# ("a leading digit is just a byte") provable on the host.
+# Which log the lens is reading. The sources tag severity differently, so the lens is TOLD which
+# one it is looking at rather than guessing from the bytes: guessing would let a ring-3 program's
+# "3,foo" CSV line on agnos score as an error. klug_dump knows, because it opened the log; the
+# tests pass each explicitly, which is what makes the agnos rule ("a leading digit is just a
+# byte") provable on the host.
 var KLUG_SRC_RING = 0;   # agnos klug#36 ring: "[I] "/"[W] "/"[E] " tags behind an optional uptime prefix
 var KLUG_SRC_KMSG = 1;   # Linux /dev/kmsg wire records: "<pri>,<seq>,<ts>,<flags>;<msg>" + " KEY=VAL" continuations
 var KLUG_SRC_SYSLOG = 2; # Linux syslog(2) text, the /dev/kmsg fallback: "<pri>[    4.123456] msg" on every line
 
-# The kernel's klug_info/klug_warn/klug_err prefix lines with "[I] " / "[W] " /
-# "[E] " (see core/klug.cyr). Return the severity of a line beginning at `p`
-# (length `len`): 2=err, 1=warn, 0=info/plain. Lines without a recognized prefix
-# (boot lines, raw kprintln output) are level 0, exactly like "[I] ": they appear
-# in the default dump, but -w/-e DROP them, because the gate is level >= min_level.
-# That holds on agnos too — a raw kprintln panic banner carries no prefix, so hunt
-# one with `klug | grep -i panic`, not `klug -e`.
-# The agnos kernel prefixes every KERNEL-ORIGIN line with a fixed-width 15-byte uptime field —
-# "[    4.123456] ", built by klog_build_prefix in kernel/core/kprint.cyr (agnos 1.56.58). Return 15
-# if `p` starts with one, else 0.
+# The agnos kernel starts a line with a fixed-width 15-byte uptime field, "[    4.123456] "
+# (klog_build_prefix, kernel/core/kprint.cyr, agnos 1.56.58). Return 15 if `p` starts with one,
+# else 0. Not every kernel line has it: one printed while the cursor is mid-line does not, nor
+# does one appended straight to the ring, such as a ring-3 fault report.
 #
-# ⛔ THIS EXISTS BECAUSE THE LENS IS OFFSET-FIXED AND THE PREFIX WOULD HAVE DISARMED IT SILENTLY.
-# klug_level_of tests byte 0 for [ and byte 2 for ]. Under a prefix, byte 0 is still [ so the first
-# guard passes, but byte 2 is a space — so EVERY line scored level 0, `klug -w` printed nothing and
-# exited 0, and that is indistinguishable from "no warnings" — a pure silent false negative, on the
-# one command an operator reaches for when something has gone wrong.
+# ⛔ THE LENS IS OFFSET-FIXED, SO THIS FIELD WOULD DISARM IT SILENTLY. A tag is a [ at byte 0 and a
+# ] at byte 2. Behind the prefix byte 0 is still [ but byte 2 is a space, so every line would score
+# level 0 and `klug -w` would print nothing and exit 0, just as it does when there are no warnings.
 #
-# ⚠ FOUR ANCHORS, NOT ONE. Byte 0 alone is not enough: a legitimate "[E] disk error" also starts with
-# [. Requiring the . at 6, the ] at 13 and the space at 14 pins the whole fixed-width shape, and no
+# ⚠ FOUR ANCHORS, NOT ONE. Byte 0 alone is not enough: "[E] disk error" also starts with [.
+# Requiring the . at 6, the ] at 13 and the space at 14 pins the whole fixed-width shape, and no
 # level line can satisfy it (in "[E] dis" byte 6 is `s`). Cheap enough to run per line: four loads.
 #
-# ⚠ RING-3 OUTPUT NEVER CARRIES THIS PREFIX and must not be made to look as if it does — the kernel
-# raises klog_raw_depth around serial_dev_write so userland bytes pass through undecorated. A ring-3
-# line that happens to start with [ simply fails one of the four anchors and is treated as untagged,
-# which is correct: it has no severity.
+# ⚠ The kernel never adds this field to ring-3 output (it goes through kprint_user, which does not
+# decorate), but a program can print the same 15 bytes itself. On agnos the lens reads the log. It
+# does not prove who wrote a line.
 fn klug_time_prefix_len(p, len): i64 {
     if (len < 15) { return 0; }
     if (load8(p) != 91)       { return 0; }     # 91 = [
@@ -79,8 +70,8 @@ fn klug_time_prefix_len(p, len): i64 {
 # 4 -> WARN, everything else -> ALL. Facility bits are ignored on purpose — a userspace
 # writer's "12," (user.warning) is still a warning.
 # Returns -1 when the bytes at `p` are NOT a record header (no leading decimal run, or one not
-# followed by a comma), so a caller can tell "notice" (ALL) from "not a record" (also ALL, but
-# klug_has_level_tag must not count it and klug_line_level must look at the record before it).
+# followed by a comma), so a caller can tell "notice" (ALL) from "not a record" (dropped by -w too,
+# but it is no tag, and klug_line_level must look at the record before it).
 # The decimal run is capped at 10 digits: a longer one is not a priority and is refused as
 # not-a-record rather than wrapped into one.
 fn klug_kmsg_pri_level(p, len): i64 {
@@ -141,143 +132,86 @@ fn klug_syslog_pri_level(p, len): i64 {
     return 0 - 1;                                      # "<123" to the end: never closed
 }
 
-# The record-header level of a line from one of the two Linux sources, or -1 for not-a-record.
-fn klug_record_level(p, len, src): i64 {
+# The severity the line at `p` (length `len`) from `src` is TAGGED with, KLUG_LVL_*, or -1 when it
+# carries no tag at all.
+#   KLUG_SRC_RING — klug_info / klug_warn / klug_err (agnos core/klug.cyr) start a line with the 4
+#                   bytes "[I] " / "[W] " / "[E] ", behind the uptime field if there is one. A raw
+#                   kprintln has no tag, and most of a boot log is that, a panic banner included,
+#                   so hunt a panic with `klug | grep -i panic` and not `klug -e`.
+#   KLUG_SRC_KMSG — the record's syslog priority (klug_kmsg_pri_level).
+#   KLUG_SRC_SYSLOG — the same priority, off the "<pri>" that opens every line.
+# ⚠ Only the START of a line is read. A kernel "[E] " that lands behind unfinished ring-3 output (an
+# idle shell's prompt) is not seen. Looking further in would match any text that quotes a tag, and
+# klug's own stderr is in the ring too, so that is the kernel's to fix, by ending the line first.
+fn klug_tag_level(p, len, src): i64 {
     if (src == KLUG_SRC_KMSG) { return klug_kmsg_pri_level(p, len); }
-    return klug_syslog_pri_level(p, len);
-}
-
-# Severity of the line at `p` (length `len`) as read from `src`: KLUG_LVL_ERR / _WARN / _ALL.
-#   KLUG_SRC_RING — the agnos tag lens: "[E] " -> ERR, "[W] " -> WARN, "[I] " and anything else
-#                   (boot lines, raw kprintln, ring-3 output) -> ALL, after stepping over the
-#                   1.56.58 uptime prefix. klug_time_prefix_len above says why the anchors are
-#                   what they are.
-#   KLUG_SRC_KMSG — the /dev/kmsg lens: the record's syslog priority decides (klug_kmsg_pri_level).
-#                   A line that is not a record header — a " KEY=VAL" continuation, or garbage —
-#                   is ALL here; klug_line_level is what hands a continuation its record's level.
-#   KLUG_SRC_SYSLOG — the syslog(2) lens: the same priority, off the "<pri>" that opens every line.
-# Stateless and per-line on purpose: klug_dump feeds it one line at a time.
-fn klug_level_of(p, len, src): i64 {
-    if (src != KLUG_SRC_RING) {
-        var k = klug_record_level(p, len, src);
-        if (k >= 0) { return k; }
-        return KLUG_LVL_ALL;
-    }
+    if (src == KLUG_SRC_SYSLOG) { return klug_syslog_pri_level(p, len); }
     var toff = klug_time_prefix_len(p, len);           # step over "[    4.123456] " if present
     var q = p + toff;
-    var qlen = len - toff;
-    if (qlen < 4) { return KLUG_LVL_ALL; }
-    if (load8(q) != 91) { return KLUG_LVL_ALL; }       # '[' = 91
-    if (load8(q + 2) != 93) { return KLUG_LVL_ALL; }   # ']' = 93
+    if (len - toff < 4) { return 0 - 1; }
+    if (load8(q) != 91) { return 0 - 1; }              # '[' = 91
+    if (load8(q + 2) != 93) { return 0 - 1; }          # ']' = 93
+    if (load8(q + 3) != 32) { return 0 - 1; }          # ' ' = 32: "[E]xit" is a menu, not an error
     var c = load8(q + 1);
     if (c == 69) { return KLUG_LVL_ERR; }              # 'E' = 69
     if (c == 87) { return KLUG_LVL_WARN; }             # 'W' = 87
-    return KLUG_LVL_ALL;                               # 'I' or anything else
+    if (c == 73) { return KLUG_LVL_ALL; }              # 'I' = 73
+    return 0 - 1;
 }
 
-# Does this line carry a RECOGNIZED level tag at all? Distinct from klug_level_of,
-# which cannot answer it: that fn returns KLUG_LVL_ALL (0) both for a real "[I] "
-# and for a line with no tag whatsoever, because both must appear in a bare dump.
-#
-# ⛔⛔ WHY THIS EXISTS — `-w`/`-e` COULD REPORT "NO WARNINGS" ON A KERNEL THAT HAS NO
-# LENS AT ALL, AND THAT IS THE STATE AGNOS SHIPS IN TODAY. The kernel's klug_info/
-# klug_warn/klug_err have exactly THREE call sites and all three sit inside
-# `#ifdef EXEC_SELFTEST` (agnos kernel/core/main.cyr `exec_disk_selftest`; lines 3072-3074,
-# guarded 2924-3370, as of agnos 1.57.12), which is off in every production build. So a
-# real boot log contains ZERO tagged lines, every line scores level 0, `klug -w` prints
-# nothing and exits 0 — and "this box logged no warnings" is indistinguishable from
-# "this filter is a no-op".
-# A tool that cannot tell those apart is worse than one without the flag.
-#
-# ⚠ AND IT IS ABOUT TO MATTER MORE, NOT LESS. The lens is a FIXED-OFFSET test — '['
-# at byte 0, ']' at byte 2 — so ANY field prepended to the line disarms it silently.
-# A Linux-style "[    4.123456] " uptime prefix is the live proposal for the agnos
-# kernel log; the day it lands, every line here scores 0. This counter is what turns
-# that from a silent false negative into a message on stderr.
-# On the /dev/kmsg source a record header IS the tag — a "6," info record counts exactly as
-# a "[I] " line does on the ring: level 0, but present, so a filter that drops everything is
-# reported as "no warnings" and not as "no lens". A syslog(2) "<pri>" counts the same way.
-fn klug_has_level_tag(p, len, src): i64 {
-    if (src != KLUG_SRC_RING) {
-        if (klug_record_level(p, len, src) >= 0) { return 1; }
-        return 0;
-    }
-    var toff = klug_time_prefix_len(p, len);           # step over "[    4.123456] " if present
-    var q = p + toff;
-    var qlen = len - toff;
-    if (qlen < 4) { return 0; }
-    if (load8(q) != 91) { return 0; }                  # '[' = 91
-    if (load8(q + 2) != 93) { return 0; }              # ']' = 93
-    var c = load8(q + 1);
-    if (c == 69) { return 1; }                         # 'E'
-    if (c == 87) { return 1; }                         # 'W'
-    if (c == 73) { return 1; }                         # 'I'
-    return 0;
-}
-
-# The per-line level the dump actually filters on. klug_level_of, except that on the /dev/kmsg
-# source a line beginning with a space is a CONTINUATION of the record before it — the
-# " SUBSYSTEM=usb" / " DEVICE=+usb:1-2" dictionary lines the kernel appends to dev_printk
-# records — and carries no priority of its own. It inherits `prev`, the level of the last
-# header, so `klug -e` keeps an error's context lines with the error instead of dropping them
-# as level-0 noise. On the ring source a leading space is just a byte and `prev` is never
-# consulted: a ring-3 program indenting its output is not continuing the kernel line above it.
-fn klug_line_level(p, len, src, prev): i64 {
+# The level the dump filters on: the line's own `tag` (klug_tag_level) when it has one, else ALL,
+# which -w/-e drop. Except that on /dev/kmsg a line beginning with a space is a CONTINUATION of the
+# record before it — the " SUBSYSTEM=usb" / " DEVICE=+usb:1-2" dictionary lines the kernel appends
+# to dev_printk records — and takes `prev`, the level of the line before, so `klug -e` keeps an
+# error's context lines with the error. On the ring a leading space is just a byte: a ring-3
+# program indenting its output is not continuing the kernel line above it.
+fn klug_line_level(p, tag, src, prev): i64 {
+    if (tag >= 0) { return tag; }
     if (src == KLUG_SRC_KMSG) {
-        if (len > 0) {
-            if (load8(p) == 32) { return prev; }       # ' ' = 32
-        }
+        if (load8(p) == 32) { return prev; }           # ' ' = 32
     }
-    return klug_level_of(p, len, src);
+    return KLUG_LVL_ALL;
 }
 
-# `-h`/`--help`: usage on stdout, exit 0. The agnos build appends the redirect warning
-# (see the comment inside); the Linux build appends how the lens reads /dev/kmsg.
-fn klug_usage(): i64 {
-    println("klug — dump the AGNOS kernel log (the klug unified ring buffer).");
-    println("");
-    println("usage: klug [-w|--warn] [-e|--err] [-h|--help]");
-    println("  (no flags)   dump the whole kernel log");
-    println("  -w, --warn   only warnings and errors ([W]/[E])");
-    println("  -e, --err    only errors ([E])");
-    println("  -h, --help   this help");
-    println("");
-    println("filter further with the shell: klug | grep <pattern>");
-    # ⚠ AGNOS ONLY — reading the log CONSUMES it, unless you redirect. fd 1 is a
-    # VFS_DEVICE, so klug's own write(1,…) lands in vfs_write's device arm →
-    # dev_write → serial_dev_write (core/devs.cyr) → kprint → klug_append: every
-    # console-bound ring-3 byte is appended to the very ring klug#36 just read.
-    # The dump is up to KLUG_RING_BYTES and the ring is exactly KLUG_RING_BYTES,
-    # so a console dump re-appends the whole log to itself; while the ring is
-    # still short of full (a ~20 KB boot log) that DOUBLES it, and the second
-    # dump wraps and takes the boot head with it. Redirecting is not a nicety —
-    # it is how the log survives being read. A pipe is safe for the same reason
-    # the redirect is: a pipe fd takes vfs_write's VFS_PIPE arm, never kprint, so
-    # only grep's matched lines are console-bound.
-    # ⛔ Do NOT drop this note if a kernel-side fix ever lands — suppressing the
-    # tap for klug#36's own output fixes THIS tool, not the property (any large
-    # console dump still ages the ring), and klug is staged onto older kernels
-    # by agnos/scripts/burn/stage-tools.sh.
-    # agnos-side: docs/development/state.md records the mechanism as unfixed BY
-    # DECISION (1.56.48), and core/syscall.cyr `fault_kill_current` carries the
-    # same `run /bin/klug > /f.txt` note.
+# `-h`/`--help`: usage through `writer`, as a dump goes (see klug_write_loop). Returns the exit code:
+# 0, or 1 when it could not all be written.
+#
+# ⚠ AGNOS SAYS TO REDIRECT. fd 1 is a VFS_DEVICE there, so klug's own write(1,…) goes vfs_write's
+# device arm → dev_write → serial_dev_write (core/devs.cyr) → kprint_user → klug_append: every byte
+# a ring-3 program puts on the console is appended to the ring klug#36 just read. A dump to the
+# console therefore puts the log into the log again: later reads show lines twice, and since an
+# escape is four bytes for one (klug_put), the copy can be longer than the ring and push the oldest
+# boot lines out for good. A pipe or a file never reaches that arm.
+# ⛔ Do NOT drop this note if the kernel stops tapping klug's own output: klug is staged onto older
+# kernels too (agnos scripts/burn/stage-tools.sh).
+fn klug_usage(writer, mode): i64 {
+    var text = "klug — dump the AGNOS kernel log (the klug unified ring buffer).\n"
+        + "\n"
+        + "usage: klug [-w|--warn] [-e|--err] [-h|--help]\n"
+        + "  (no flags)   dump the whole kernel log\n"
+        + "  -w, --warn   only warnings and errors ([W]/[E])\n"
+        + "  -e, --err    only errors ([E])\n"
+        + "  -h, --help   this help\n"
+        + "\n"
+        + "filter further with the shell: klug | grep <pattern>\n"
+        + "\n";
     #ifdef CYRIUS_TARGET_AGNOS
-    println("");
-    println("on AGNOS, redirect instead of dumping to the console:");
-    println("      run /bin/klug > /f.txt");
-    println("  the console write path feeds the klug ring, so dumping the log to");
-    println("  the console re-appends the dump to the log and ages the oldest boot");
-    println("  lines out. Piping is safe: klug | grep writes into the pipe, and");
-    println("  only the matched lines reach the console.");
+    var more = "on AGNOS, redirect instead of dumping to the console:\n"
+        + "      klug > /f.txt\n"
+        + "  what a program prints on the console goes into the kernel log too, so a dump\n"
+        + "  to the console puts the log into the log again, and can push its oldest lines\n"
+        + "  out. Piping is safe: with klug | grep only the matched lines reach the console.\n";
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    println("");
-    println("on Linux the log is /dev/kmsg (needs root, or kernel.dmesg_restrict=0), dumped");
-    println("  as its raw records; the lens reads each record's syslog level:");
-    println("  -w = warning and worse (level <= 4), -e = err and worse (level <= 3).");
-    println("  if /dev/kmsg cannot be opened, the log comes from syslog(2) as <pri>[time] msg.");
+    var more = "on Linux the log is /dev/kmsg (needs root, or kernel.dmesg_restrict=0), dumped\n"
+        + "  as its raw records; the lens reads each record's syslog level:\n"
+        + "  -w = warning and worse (level <= 4), -e = err and worse (level <= 3).\n"
+        + "  if /dev/kmsg gives no log, it comes from syslog(2) as <pri>[time] msg.\n";
     #endif
-    return 0;
+    var rc = klug_write_loop(writer, mode, text, strlen(text));
+    if (rc == 0) { rc = klug_write_loop(writer, mode, more, strlen(more)); }
+    if (rc != 0) { klug_err_line("klug: stdout write failed"); }
+    return rc;
 }
 
 # -EINTR. klug installs no signal handlers, so this is belt-and-braces.
@@ -285,15 +219,18 @@ var KLUG_EINTR = 0 - 4;
 # -EAGAIN / -EPIPE as a /dev/kmsg read returns them (Linux values; the drain is Linux-only).
 var KLUG_EAGAIN = 0 - 11;
 var KLUG_EPIPE = 0 - 32;
-# Bound on consecutive no-progress retries before we give up: agnos write yields (the consumer
-# is gone) and /dev/kmsg -EINTR / -EPIPE re-reads (the reader never yields a record).
+# Bound on consecutive retries that got nowhere: a write that keeps answering "again", or a
+# /dev/kmsg read that never yields a record. ⚠ On agnos a retry is a yield, and since 1.57.7 a yield
+# with nothing else to run sleeps up to a 10 ms tick, so there this is about 17 minutes and not the
+# blink it was. Nothing at agnos 1.58.2 answers 0 to klug's writes (a full pipe blocks, a full disk is
+# -1). On 1.57.7 to 1.57.20 a full disk does, and `klug > /f.txt` waits it out before saying so.
 var KLUG_STALL_MAX = 100000;
 
-# The largest record a /dev/kmsg read hands out: the kernel's CONSOLE_EXT_LOG_MAX, the size of
-# devkmsg_read's output buffer (longer records are truncated to it). ⛔ NOT AN OPTIMISATION: a
-# read offered fewer bytes than the next record fails -EINVAL, and devkmsg_read advances the
-# reader past that record BEFORE its size check — the record is lost, not held back. The drain
-# offers at least this much on every read so that can never happen.
+# The most a /dev/kmsg read hands out. 7.3.9 cuts a record at 2048 bytes and older kernels at 8192
+# (CONSOLE_EXT_LOG_MAX), so this is the larger. ⛔ NOT AN OPTIMISATION: a read offered fewer bytes
+# than the next record fails -EINVAL, and devkmsg_read advances the reader past that record BEFORE
+# its size check — the record is lost, not held back. The drain offers at least this much on every
+# read so that can never happen.
 var KLUG_KMSG_REC_MAX = 8192;
 
 # Zero-return policy for the write loop — what a write that accepted NOTHING means. Chosen
@@ -301,12 +238,44 @@ var KLUG_KMSG_REC_MAX = 8192;
 # and unit-tested, on the host. Until 0.2.0 the agnos arm sat behind #ifdef and had never
 # executed anywhere but on iron, which is the one place a bug in it is expensive to find.
 var KLUG_WR_LINUX = 0;   # 0 is pathological (fail); -EINTR retries; any other negative is fatal
-var KLUG_WR_AGNOS = 1;   # 0 is pipe backpressure (yield + retry, bounded by KLUG_STALL_MAX); any negative is fatal
+var KLUG_WR_AGNOS = 1;   # 0 is backpressure (yield + retry); any negative is fatal
+# This target's, for the callers outside the harness.
+#ifdef CYRIUS_TARGET_AGNOS
+var KLUG_WR_NATIVE = 1;
+#endif
+#ifndef CYRIUS_TARGET_AGNOS
+var KLUG_WR_NATIVE = 0;
+#endif
 
-# The production writer: fd 1, one raw write, no looping — looping is klug_write_loop's job.
-# Shaped `(p, len) -> count-or-negative-errno` so a test can stand a scripted fake in its place.
+# One raw write to `fd`, no looping: looping is klug_write_loop's job.
+#
+# An output with O_NONBLOCK set answers -EAGAIN when it is full. Nobody sets that for klug: the flag
+# belongs to the open file, so a terminal or a pipe klug shares with a program that sets it (node,
+# ssh) hands it over. Through 0.3.3 that ended the dump, short of its newest records. Now klug waits
+# for room, up to `ms` milliseconds (negative: as long as it takes, as a blocking write would), and
+# answers -EINTR, which means "again" to the loop. When the wait itself fails or runs out, the
+# -EAGAIN stands and the loop stops on it.
+#
+# agnos never answers -EAGAIN. Its write waits for room too, because the 4th argument klug does not
+# pass is 0 there (cyrius zeroes it): nonzero is agnos's O_NONBLOCK.
+fn klug_fd_write(fd, p, len, ms): i64 {
+    var r = syscall(SYS_WRITE, fd, p, len);
+    #ifndef CYRIUS_TARGET_AGNOS
+    if (r == KLUG_EAGAIN) {
+        var ready = fd_wait_ready(fd, 1, ms);           # 1 = for writing
+        if (ready == 1) { return KLUG_EINTR; }
+        if (ready == KLUG_EINTR) { return KLUG_EINTR; }
+    }
+    #endif
+    return r;
+}
+
+# The production writer: fd 1. Shaped `(p, len) -> count-or-negative-errno` so a test can stand a
+# scripted fake in its place. It takes 64 KB at a time: a datagram or seqpacket socket refuses a
+# message longer than its buffer outright, and klug holds up to 2 MB of the log.
 fn klug_stdout_write(p, len): i64 {
-    return syscall(SYS_WRITE, 1, p, len);
+    if (len > KLUG_RING_BYTES) { len = KLUG_RING_BYTES; }
+    return klug_fd_write(1, p, len, 0 - 1);
 }
 
 # The production reader: one raw read of `fd` — on /dev/kmsg, exactly one record. Shaped
@@ -317,22 +286,20 @@ fn klug_fd_read(fd, p, len): i64 {
 
 # Write EXACTLY `len` bytes from `p` through `writer` (a `&fn(p, len)` returning the count
 # accepted, or a negative errno), looping over short writes under `mode`'s zero-return policy.
-# Returns 0 when all `len` bytes were accepted, 1 otherwise. klug_emit is the only caller;
-# klug_dump hands it fd 1 (klug_stdout_write) with this target's policy.
+# Returns 0 when all `len` bytes were accepted, 1 otherwise.
 #
-# WHY THIS EXISTS: a single write(1, buf, 65536) is not a promise of 65536 bytes.
-#   · agnos `pipe_write` (kernel/core/vfs.cyr) refuses past PIPE_RING = 4080 and
-#     returns a SHORT count on purpose — "a short return is the contract". So
-#     `klug | grep panic`, the command klug's own help text calls safe, delivered
-#     at most 4080 bytes of a 20–64 KB log until this loop existed.
-#   · agnos `ext2_write_at` returns a PARTIAL count on ENOSPC, so `run /bin/klug >
-#     /f.txt` on a full disk silently kept only the head. Linux does the same.
-#   · The console arm is NOT affected: `serial_dev_write` (core/devs.cyr) chunks
-#     internally and returns the full count — it was rewritten because of this very
-#     bug, which the kernel worked around on that one arm and no other.
-# A 0 return means DIFFERENT THINGS on the two targets and must not be merged: on
-# agnos it is backpressure from a ring whose consumer has not been scheduled yet
-# (retry after a yield), on Linux it is pathological (fail).
+# WHY THIS EXISTS: a single write(1, buf, 65536) is not a promise of 65536 bytes. Through 0.1.4
+# klug made one write and called it done.
+#   · A pipe takes what fits. agnos's holds 4080 bytes, so `klug | grep panic`, the command klug's
+#     own help calls safe, delivered at most that much of a 20–64 KB log. Since agnos 1.57.9 such a
+#     write waits until the reader has taken it all; klug is staged onto older kernels too.
+#   · A disk that fills up takes what is left, so `klug > /f.txt` silently kept only the head.
+#   · agnos's console and PTY arms may cut a large write as well.
+# A 0 return means DIFFERENT THINGS on the two targets and must not be merged: on agnos it is
+# backpressure from a ring whose consumer has not been scheduled yet (retry after a yield), on Linux
+# it is pathological (fail). Retries are bounded (KLUG_STALL_MAX), so an output that keeps answering
+# "again" and takes nothing cannot spin klug for ever. One that is only full is waited for, however
+# long that takes (klug_fd_write).
 fn klug_write_loop(writer, mode, p, len): i64 {
     var w = 0;
     var stall = 0;
@@ -341,29 +308,119 @@ fn klug_write_loop(writer, mode, p, len): i64 {
         if (r > 0) { w = w + r; stall = 0; }
         else {
             if (mode == KLUG_WR_AGNOS) {
-                # -1 is a real error (bad fd / write end closed) — stop, do not spin.
-                if (r < 0) { return 1; }
-                # r == 0: pipe ring full. Yield so the consumer runs, and bound the
-                # stall so a vanished consumer (`klug | head`) cannot hang klug forever
-                # — agnos pipe_write gives the writer no reader-gone signal.
-                if (stall >= KLUG_STALL_MAX) { return 1; }
-                stall = stall + 1;
-                sys_sched_yield();
+                if (r < 0) { return 1; }               # bad fd, full disk, no reader left
             } else {
                 if (r == 0) { return 1; }
-                if (r != KLUG_EINTR) { return 1; }   # -EINTR retries; anything else is fatal
+                if (r != KLUG_EINTR) { return 1; }     # -EINTR retries; anything else is fatal
             }
+            if (stall >= KLUG_STALL_MAX) { return 1; }
+            stall = stall + 1;
+            if (mode == KLUG_WR_AGNOS) { sys_sched_yield(); }
         }
     }
     return 0;
 }
 
+# How many of the `left` bytes at `p`, in a log read from `src`, must go out as \xNN: 0, 1 or 2.
+#
+# ⛔ WHY. Bytes in the kernel log are not the kernel's: an unprivileged process puts some there just
+# by crashing under a name of its choice, and on agnos everything a program prints on the console
+# lands there. A terminal obeys them. Four bytes (ESC ] 0 ;) make it swallow every log line that
+# follows. Through 0.3.3 klug passed them on.
+#   KLUG_SRC_KMSG   — the kernel has done it already, so klug_put never asks.
+#   KLUG_SRC_SYSLOG — that same rule (printk's msg_add_ext_text): everything outside printable
+#                     ASCII, and the backslash that opens an escape. Both Linux sources agree.
+#   KLUG_SRC_RING   — control characters only, and not the tab: programs print UTF-8. That has 32
+#                     more of them, U+0080 to U+009F, two bytes each: c2 80 to c2 9f. agnos's own
+#                     console ignores those, but Linux's takes U+009B for ESC [, and an agnos dump
+#                     is read there too. A lone 80 to 9f is no character, and part of many (É is
+#                     c3 89), so it stays.
+# A newline ends a line on every source, so it stays.
+fn klug_escape_len(p, left, src): i64 {
+    var c = load8(p);
+    if (c == 10) { return 0; }
+    if (c < 32) {
+        if (c == 9) {
+            if (src == KLUG_SRC_RING) { return 0; }
+        }
+        return 1;
+    }
+    if (c == 127) { return 1; }
+    if (src == KLUG_SRC_RING) {
+        if (c != 194) { return 0; }                    # 194 = c2
+        if (left < 2) { return 0; }
+        var d = load8(p + 1);
+        if (d < 128) { return 0; }
+        if (d > 159) { return 0; }
+        return 2;
+    }
+    if (c > 127) { return 1; }
+    if (c == 92) { return 1; }                         # '\\' = 92
+    return 0;
+}
+
+# Where klug_put builds a stretch of the log that needs escapes.
+enum KlugOut { KLUG_OUT_WORDS = 1024; }                # ×u64 = 8192 B
+var klug_out[KLUG_OUT_WORDS];
+
+# Write `buf[0..len)` of a log read from `src` through `writer`, with whatever klug_escape_len
+# names as \xNN. Returns what klug_write_loop does. Clean bytes, which is nearly every log, go
+# straight from `buf` in one write. The rest are gathered in klug_out first and not written escape
+# by escape: on agnos each write of `klug > /f.txt` is a read-modify-write of the disk.
+fn klug_put(writer, mode, src, buf, len): i64 {
+    if (src == KLUG_SRC_KMSG) { return klug_write_loop(writer, mode, buf, len); }
+    var i = 0;
+    while (i < len) {
+        if (klug_escape_len(buf + i, len - i, src) > 0) { break; }
+        i = i + 1;
+    }
+    if (i == len) { return klug_write_loop(writer, mode, buf, len); }
+    var hex = "0123456789abcdef";
+    var n = 0;                                          # bytes waiting in klug_out
+    var esc = 0;                                        # bytes still to escape
+    i = 0;
+    while (i < len) {
+        if (n > KLUG_OUT_WORDS * 8 - 4) {               # no room for an escape
+            if (klug_write_loop(writer, mode, &klug_out, n) != 0) { return 1; }
+            n = 0;
+        }
+        var c = load8(buf + i);
+        if (esc == 0) { esc = klug_escape_len(buf + i, len - i, src); }
+        if (esc > 0) {
+            esc = esc - 1;
+            store8(&klug_out + n, 92);                  # '\\'
+            store8(&klug_out + n + 1, 120);             # 'x' = 120
+            store8(&klug_out + n + 2, load8(hex + (c >> 4)));
+            store8(&klug_out + n + 3, load8(hex + (c & 15)));
+            n = n + 4;
+        } else {
+            store8(&klug_out + n, c);
+            n = n + 1;
+        }
+        i = i + 1;
+    }
+    return klug_write_loop(writer, mode, &klug_out, n);
+}
+
 # Diagnostics go to fd 2: fd 1 carries the dump, so error prose on stdout lands
 # inside `klug > f.txt` and gets piped into `klug | grep`. On agnos a failed
 # fd-1 write is precisely the case where fd 1 cannot take more bytes anyway.
+#
+# When fd 2 is non-blocking and full, a note waits for room like the dump, because the two are often
+# the same terminal and the dump has just filled it. But not for ever: a second, once. After a note
+# that did not get out, the rest get no wait. A note is not worth holding the log for.
+var klug_err_ms = 1000;
+
+# The writer for notes: fd 2, waiting klug_err_ms at most.
+fn klug_stderr_write(p, len): i64 {
+    return klug_fd_write(2, p, len, klug_err_ms);
+}
+
+# Write `s` and a newline to stderr. What does not get out is dropped: see klug_err_ms.
 fn klug_err_line(s: cstring): i64 {
-    syscall(SYS_WRITE, 2, s, strlen(s));
-    syscall(SYS_WRITE, 2, "\n", 1);
+    # KLUG_WR_LINUX on agnos too: a 0 there means "try again", and a note does not.
+    if (klug_write_loop(&klug_stderr_write, KLUG_WR_LINUX, s, strlen(s)) != 0) { klug_err_ms = 0; }
+    if (klug_write_loop(&klug_stderr_write, KLUG_WR_LINUX, "\n", 1) != 0) { klug_err_ms = 0; }
     return 0;
 }
 
@@ -373,8 +430,10 @@ fn klug_err_line(s: cstring): i64 {
 # a NULL. Since cyrius 6.7.21 lib/args.cyr reads it there on Linux too, but copies it into a fresh
 # mapping, which a box short of address space can refuse. (Before that it read /proc/self/cmdline,
 # which took a mounted /proc, a free fd and a 2 MB heap.) So on Linux, in order:
-#   1. the initial stack, read in place: it takes nothing, so it cannot fail on a sick box.
-#   2. lib/args.cyr: only when the stack did not check out, which a compiler change would do.
+#   1. the initial stack, read in place: it takes nothing, so it cannot fail on a sick box. The
+#      compiler parks its address at entry, in the stdlib's `_args_sp0`. The name is
+#      stdlib-private, and klug only reads it. If it is ever renamed, klug stops compiling.
+#   2. lib/args.cyr: only when the stack did not check out, which a compiler change could do.
 #   3. neither: dump the WHOLE log and say so on stderr. It is a superset of what any filter
 #      would print, so the line an operator came for is in it. NEVER refuse to run.
 # agnos has only lib/args.cyr: its entry parks the stack, so that IS step 1.
@@ -388,13 +447,6 @@ fn klug_err_line(s: cstring): i64 {
 #
 # ⚠ So nothing on klug's path may call alloc(). Since cyrius 6.7.19 step 2 does not either.
 
-# The longest argv and the deepest call chain the stack readers walk, and the widest gap one
-# saved rbp may leave to the next (this runs on every launch, so a wild rbp must not be chased).
-# klug takes a handful of flags; past these bounds it is the next step, not a crash.
-var KLUG_ARGV_MAX = 4096;
-var KLUG_FRAME_MAX = 64;
-var KLUG_FRAME_SPAN = 1048576;
-
 # The initial stack klug_argc / klug_argv read, or 0 for lib/args.cyr's copy of the command line.
 var klug_stack_args = 0;
 
@@ -407,7 +459,6 @@ fn klug_stack_argc(sp): i64 {
     var p = load64(sp + 8);
     while (p != 0) {
         if (p <= sp) { return 0 - 1; }
-        if (n >= KLUG_ARGV_MAX) { return 0 - 1; }
         n = n + 1;
         p = load64(sp + 8 + n * 8);
     }
@@ -437,8 +488,8 @@ fn klug_args_lost(rc, ac): i64 {
 }
 
 #ifndef CYRIUS_TARGET_AGNOS
-# The three steps, with `sp` the initial stack as klug_init_sp found it. Returns 0 when klug has
-# its command line, or 1 when it does not: stderr says so, and the dump goes ahead whole.
+# The three steps, with `sp` the initial stack. Returns 0 when klug has its command line, or 1
+# when it does not: stderr says so, and the dump goes ahead whole.
 fn klug_args_pick(sp): i64 {
     if (klug_stack_argc(sp) >= 0) {
         klug_stack_args = sp;
@@ -449,47 +500,6 @@ fn klug_args_pick(sp): i64 {
     klug_err_line("      dumping the whole log instead.");
     return 1;
 }
-
-# The caller's frame pointer: the saved rbp, so a frame that is still live when this returns.
-# The same shape as lib/args_agnos.cyr's r15 read. 0 on aarch64, which lands on step 3.
-fn klug_frame(): i64 {
-    var result = 0;
-    #ifndef CYRIUS_ARCH_AARCH64
-    asm {
-        0x48; 0x8B; 0x45; 0x00;    # mov rax, [rbp]
-        0x48; 0x89; 0x45; 0xF8;    # mov [rbp-8], rax   (-> result, the first local)
-    }
-    #endif
-    return result;
-}
-
-# Climb the frame chain from `f` to the outermost frame and return the stack pointer of whatever
-# called it, or 0 when the chain does not end cleanly. Pure over the chain: the tests walk fakes.
-fn klug_frame_walk(f): i64 {
-    var hops = 0;
-    while (f != 0) {
-        var up = load64(f);
-        if (up == 0) { return f + 16; }
-        if (up <= f) { return 0; }                      # a frame chain climbs the stack
-        if (up - f > KLUG_FRAME_SPAN) { return 0; }     # one small frame at a time
-        if (hops >= KLUG_FRAME_MAX) { return 0; }
-        hops = hops + 1;
-        f = up;
-    }
-    return 0;
-}
-
-# The kernel's initial stack, or 0 when it cannot be found. Since cyrius 6.7.21 the compiler parks
-# it at entry on Linux too, in the stdlib-private `_args_sp0`; this finds it without that name.
-# cyrius's top-level code runs on the kernel's rsp and never moves it, and the kernel starts a
-# process with rbp = 0, so the frame chain ends at the first fn top-level called. Its saved rbp is
-# that 0, its return address is at rbp+8, and the kernel's rsp is at rbp+16.
-# test_init_stack_is_the_kernels pins this against the real argv, so a compiler that changes the
-# layout goes red at its pin bump; here it only lands on step 2.
-fn klug_init_sp(): i64 {
-    var sp = klug_frame_walk(klug_frame());
-    return sp;                                          # not a tail call: that pops klug_frame's frame
-}
 #endif
 
 # Set up the command line for klug_argc / klug_argv. Whatever happens here, klug runs. Returns
@@ -499,25 +509,25 @@ fn klug_args_open(): i64 {
     return args_init();
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    return klug_args_pick(klug_init_sp());
+    return klug_args_pick(_args_sp0);
     #endif
 }
 
 #ifndef CYRIUS_TARGET_AGNOS
-# syslog(2)'s commands (linux/syslog.h), and x86_64's number for it: lib/syscalls names neither.
+# syslog(2)'s commands (linux/syslog.h) and its number: lib/syscalls names neither.
 var KLUG_SYSLOG_READ_ALL = 3;
 var KLUG_SYSLOG_SIZE_BUFFER = 10;
+#ifdef CYRIUS_ARCH_AARCH64
+var KLUG_SYS_SYSLOG = 116;
+#endif
+#ifndef CYRIUS_ARCH_AARCH64
 var KLUG_SYS_SYSLOG = 103;
+#endif
 
 # The production syslog(2): one raw call. Shaped `(cmd, p, len) -> count-or-negative-errno` so a
-# test can stand a scripted fake in its place. It declines on aarch64, which has another number.
+# test can stand a scripted fake in its place.
 fn klug_sys_syslog(cmd, p, len): i64 {
-    #ifndef CYRIUS_ARCH_AARCH64
     return syscall(KLUG_SYS_SYSLOG, cmd, p, len);
-    #endif
-    #ifdef CYRIUS_ARCH_AARCH64
-    return 0 - 38;
-    #endif
 }
 
 # `len` bytes of fresh zeroed memory, or 0. A raw mmap and NOT alloc(): alloc_init exits when
@@ -528,55 +538,109 @@ fn klug_map(len): i64 {
     return p;
 }
 
+# Room for `want` bytes: a fresh mapping, halved until the box grants one, or `buf` (`cap` bytes)
+# when it grants none bigger than that. Returns (address, size). Pages cost nothing until they are
+# written, though where transparent huge pages are on the first write can take 2 MB at once.
+# ⚠ A GRANTED MAPPING IS NOT GRANTED MEMORY. A memory cgroup refuses nothing here and kills klug when
+# it writes to a page too many. So never read more ahead than the job needs (KLUG_KMSG_ROOM).
+fn klug_room(want, buf, cap): (i64, i64) {
+    while (want > cap) {
+        var p = klug_map(want);
+        if (p != 0) { return (p, want); }
+        want = want >> 1;
+    }
+    return (buf, cap);
+}
+
+# How far READ_ALL's idea of the text can outgrow the ring. The worst record is all newlines: each
+# is one byte of ring and one "<pri>[time][caller] " prefix, up to 35 bytes, of text.
+var KLUG_SYSLOG_GROWTH = 36;
+# syslog(2) and read(2) take an int. A longer length reaches syslog(2) as a negative one.
+var KLUG_INT_MAX = 0x7FFFFFFF;
+
 # Dump the log through `sys` (a `&fn(cmd, p, len)`; klug_dump hands it klug_sys_syslog) when
-# /dev/kmsg cannot be opened, writing lines at or above `min_level` through `writer`. Returns
-# klug_emit's exit code, or -1 when syslog(2) gave no log either, with nothing written.
+# /dev/kmsg gave none, writing lines at or above `min_level` through `writer`. Returns klug_emit's
+# exit code, or -1 when syslog(2) gave no log either, with nothing written.
 #
 # ⛔ WHY IT EXISTS. /dev/kmsg is a path, so it needs a mounted /dev and a free fd, and a chroot or
 # a minimal container often has neither. syslog(2) is a syscall and needs neither, nor /proc: it
 # takes only the privilege /dev/kmsg itself takes, so if klug was allowed to read the log at all,
 # this works. Through 0.3.1 a missing /dev/kmsg was exit 1 with no log.
 #
-# READ_ALL renders the newest records that fit, so `buf` alone would quietly lose the OLDEST of
-# any log over `cap`. The text can outgrow the ring it came from, because every record gains a
-# "<pri>[time] " prefix: at one record per 32 B of ring (printk's own sizing) twice the ring
-# holds it. So it reads into a mapping of that size, and when that is refused it reads what `buf`
-# holds, which is the newest of the log, and says so. The size call failing costs only that.
+# READ_ALL renders the newest records that fit and leaves out the rest without a word, so klug
+# offers more than the ring can render (KLUG_SYSLOG_GROWTH). ⚠ What comes back is no measure of what
+# was left out: the kernel sizes every line with its prefix but cuts a record's text at 2 KB, so a
+# few records of 900 newlines used to push the whole boot log out of a read that came back half
+# empty. When the box will not give that much room, klug takes what it does give and says so.
 #
-# The text goes out as the kernel renders it, as a /dev/kmsg dump does, in its own format, so
-# stderr says which one this is.
+# The text goes out as the kernel renders it, in its own format, so stderr says which one this is.
+# Before the dump when it can (klug_err_ready), because `klug | head` ends klug in the middle of it.
+# Otherwise after: a stderr nobody reads can kill klug or hold it, with the log already in hand.
+#
+# syslog(2) hands the log over in one piece, so this does need memory for all of it. /dev/kmsg, which
+# klug tries first, does not.
 fn klug_syslog_dump(sys, min_level, buf, cap, writer, mode): i64 {
-    var p = buf;
-    var c = cap;
-    var want = fncall3(sys, KLUG_SYSLOG_SIZE_BUFFER, 0, 0) * 2;
-    if (want > cap) {
-        var big = klug_map(want);
-        if (big != 0) { p = big; c = want; }
-    }
+    var want = fncall3(sys, KLUG_SYSLOG_SIZE_BUFFER, 0, 0) * KLUG_SYSLOG_GROWTH;
+    if (want > KLUG_INT_MAX) { want = KLUG_INT_MAX; }
+    var p, c = klug_room(want, buf, cap);
     var n = fncall3(sys, KLUG_SYSLOG_READ_ALL, p, c);
-    if (n < 0) { return 0 - 1; }
-    klug_err_line("klug: /dev/kmsg cannot be opened, so this is syslog(2)'s view of the log:");
-    klug_err_line("      <pri>[time] msg on each line, not /dev/kmsg's records.");
-    if (klug_syslog_cut(c, n) == 1) {
-        klug_err_line("klug: the log may not all have fit: this is its NEWEST part.");
+    if (n < 0) {
+        p = buf;                                        # the mapping was no use: the buffer may be
+        c = cap;
+        n = fncall3(sys, KLUG_SYSLOG_READ_ALL, p, c);
+        if (n < 0) { return 0 - 1; }
     }
-    return klug_emit(min_level, p, n, KLUG_SRC_SYSLOG, writer, mode);
+    var cut = klug_syslog_cut(want, c, n);
+    var early = klug_err_ready();
+    if (early == 1) { klug_syslog_notes(cut, n); }
+    var rc = klug_emit(min_level, p, n, KLUG_SRC_SYSLOG, writer, mode);
+    if (early == 0) { klug_syslog_notes(cut, n); }
+    return rc;
 }
 
-# Could READ_ALL have stopped short? It fills `c` with whole records, newest first, so a read
-# that ended within one worst-case record of `c` may have had an older record left over.
-fn klug_syslog_cut(c, n): i64 {
+# What stderr says about a syslog(2) dump of `n` bytes; `cut` 1 is klug_syslog_cut's "maybe not all".
+fn klug_syslog_notes(cut, n): i64 {
+    klug_err_line("klug: /dev/kmsg gave no log, so this is syslog(2)'s view of it: <pri>[time] msg on");
+    klug_err_line("      each line, and nothing from before the last `dmesg --clear`, if there was one.");
+    if (n == 0) { klug_err_line("klug: and that view is EMPTY, which does not mean that nothing was logged."); }
+    if (cut == 1) {
+        klug_err_line("klug: the log may not all have fit; if it did not, this is its NEWEST part.");
+    }
+    return 0;
+}
+
+# Would fd 2 take a note at once? 1 only for POLLOUT and nothing else: fd_wait_ready says yes to a
+# pipe whose reader is gone as well, and a write to that one is SIGPIPE.
+fn klug_err_ready(): i64 {
+    var pfd[8];                                         # struct pollfd { int fd; short events, revents; }
+    store32(&pfd, 2);
+    store32(&pfd + 4, 4);                               # events = POLLOUT, revents = 0
+    if (syscall(SYS_POLL, &pfd, 1, 0) != 1) { return 0; }
+    if (load16(&pfd + 6) != 4) { return 0; }
+    return 1;
+}
+
+# Could a READ_ALL that was offered `c` bytes and returned `n` have left something out? Yes when it
+# was offered less than the `want` nothing outgrows, or when it filled `c` to within one worst-case
+# record (all there is to go by when the size call failed and `want` is negative).
+fn klug_syslog_cut(want, c, n): i64 {
+    if (c < want) { return 1; }
     if (c - n < KLUG_KMSG_REC_MAX) { return 1; }
     return 0;
 }
+
+# How much of /dev/kmsg klug reads ahead of its first write (see klug_kmsg_drain). Most logs are
+# shorter than that: a full 1 MB ring of plain text makes 1.1 to 1.9 MB of it. ⛔ NOT "AS MUCH AS IT
+# TAKES": what klug holds counts against its memory cgroup, and a 16 MB log held whole got klug killed
+# there with nothing written.
+var KLUG_KMSG_ROOM = 2097152;
 #endif
 
-# Read the kernel log into `buf` (KLUG_RING_BYTES bytes) and write the lines at or
-# above `min_level` to stdout. Returns 0 on success, 1 on a read failure or an
-# incomplete write. This is the I/O half: it opens the log this target has and hands
-# it to code that runs under the test harness — klug_emit (agnos: the whole ring is
-# one read) or klug_kmsg_drain (Linux: /dev/kmsg, batch by batch) — with this
-# target's lens source (see KLUG_SRC_*) and write policy (see KLUG_WR_*).
+# Read the kernel log and write the lines at or above `min_level` to stdout. `buf` is
+# KLUG_RING_BYTES long. Returns 0 on success, 1 on a read failure or an incomplete write. This is
+# the I/O half: it opens the log this target has and hands it to code that runs under the test
+# harness — klug_emit (agnos: the whole ring is one read), klug_kmsg_drain or klug_syslog_dump — with
+# that log's lens (see KLUG_SRC_*) and this target's write policy (see KLUG_WR_*).
 fn klug_dump(min_level, buf): i64 {
     #ifdef CYRIUS_TARGET_AGNOS
     # Native: klug#36 copies the klug ring into buf and returns bytes written. It
@@ -584,36 +648,106 @@ fn klug_dump(min_level, buf): i64 {
     # ring is exactly KLUG_RING_BYTES, so one read is the whole log.
     var n = sys_klug(buf, KLUG_RING_BYTES);
     if (n < 0) { klug_err_line("klug: kernel log read failed"); return 1; }
-    return klug_emit(min_level, buf, n, KLUG_SRC_RING, &klug_stdout_write, KLUG_WR_AGNOS);
+    return klug_emit(min_level, buf, n, KLUG_SRC_RING, &klug_stdout_write, KLUG_WR_NATIVE);
     #endif
     #ifndef CYRIUS_TARGET_AGNOS
-    # Dev-host dogfooding: the klug ring is agnos-only, so dump the Linux kernel
-    # ring via /dev/kmsg. The node is mode 0644, but `kernel.dmesg_restrict=1` (the
-    # default on systemd distros) makes open() return EPERM for non-root anyway, so
-    # an unprivileged run normally lands in the branch below — that is the host
-    # policy, not a klug failure. O_NONBLOCK so a read returns -EAGAIN once the log
-    # is drained instead of blocking for future messages. A failed open is not the end
-    # of the log: klug_syslog_dump needs no /dev and no fd.
+    # Dev-host dogfooding: the klug ring is agnos-only, so dump the Linux kernel ring via
+    # /dev/kmsg. The node is mode 0644, but `kernel.dmesg_restrict=1` (the default on systemd
+    # distros) makes open() return EPERM for non-root anyway, so an unprivileged run normally ends
+    # in the three lines at the bottom — that is the host policy, not a klug failure. O_NONBLOCK so
+    # a read returns -EAGAIN once the log is drained instead of blocking for future messages.
+    #
+    # A /dev/kmsg that will not open is not the end of the log, and neither is one that opens and
+    # holds no record: containers bind /dev/null over it, and through 0.3.3 that was an empty dump
+    # and exit 0. klug_syslog_dump needs no /dev and no fd.
+    # ⛔ syslog(2) COMES LAST. A seccomp filter may answer it by killing klug (systemd's
+    # SystemCallFilter= does, unless told otherwise), so it is not for asking anything on the way.
     var fd = sys_open("/dev/kmsg", O_RDONLY | O_NONBLOCK, 0);
-    if (fd < 0) {
-        var sr = klug_syslog_dump(&klug_sys_syslog, min_level, buf, KLUG_RING_BYTES, &klug_stdout_write, KLUG_WR_LINUX);
-        if (sr >= 0) { return sr; }
-        klug_err_line("klug: kernel log unavailable on this host (/dev/kmsg and syslog(2) both failed);");
-        klug_err_line("      needs root, or kernel.dmesg_restrict=0.");
-        klug_err_line("      the native reader is agnos klug#36 — build with `cyrius build --agnos`.");
-        return 1;
+    if (fd >= 0) {
+        var mark = klug_kmsg_mark("/dev/kmsg");
+        var p, c = klug_room(KLUG_KMSG_ROOM, buf, KLUG_RING_BYTES);
+        var rc = klug_kmsg_drain(&klug_fd_read, fd, mark, p, c, min_level, &klug_stdout_write, KLUG_WR_NATIVE);
+        if (rc >= 0) { return rc; }
+        if (mark >= 0) { syscall(SYS_CLOSE, mark); }
+        syscall(SYS_CLOSE, fd);
+        if (p != buf) { syscall(SYS_MUNMAP, p, c); }    # klug_syslog_dump may need the room
     }
-    var rc = klug_kmsg_drain(&klug_fd_read, fd, buf, KLUG_RING_BYTES, min_level, &klug_stdout_write, KLUG_WR_LINUX);
-    syscall(SYS_CLOSE, fd);
-    return rc;
+    var sr = klug_syslog_dump(&klug_sys_syslog, min_level, buf, KLUG_RING_BYTES, &klug_stdout_write, KLUG_WR_NATIVE);
+    if (sr >= 0) { return sr; }
+    klug_err_line("klug: kernel log unavailable on this host (/dev/kmsg and syslog(2) both failed);");
+    klug_err_line("      usually it needs root, or kernel.dmesg_restrict=0; a container may block both.");
+    klug_err_line("      the native reader is agnos klug#36 — build with `cyrius build --agnos`.");
+    return 1;
     #endif
 }
 
+#ifndef CYRIUS_TARGET_AGNOS
+# A second fd on the log at `path`, parked at the end it has now, or -1 without one. Its first record
+# is then the first one logged after this. See klug_kmsg_drain.
+fn klug_kmsg_mark(path: cstring): i64 {
+    var mark = sys_open(path, O_RDONLY | O_NONBLOCK, 0);
+    if (mark < 0) { return 0 - 1; }
+    if (syscall(SYS_LSEEK, mark, 0, 2) >= 0) { return mark; }   # SEEK_END
+    syscall(SYS_CLOSE, mark);                           # still at the OLDEST record: worse than none
+    return 0 - 1;
+}
+
+# The number of the first record on `mark`, or -1 while it has none. `p` is `room` bytes to read it
+# into; they are scribbled on. -EPIPE means its record has been overwritten and the next read has a
+# later one, so ask again.
+fn klug_kmsg_end(reader, mark, p, room): i64 {
+    if (mark < 0) { return 0 - 1; }
+    var n = KLUG_EPIPE;
+    var tries = 0;
+    while (n == KLUG_EPIPE && tries < 8) {
+        n = fncall3(reader, mark, p, room);
+        tries = tries + 1;
+    }
+    if (n <= 0) { return 0 - 1; }
+    return klug_kmsg_seq(p, n);
+}
+
+# The sequence number of the /dev/kmsg record at `p`: "<pri>,<seq>,…". -1 when there is none.
+fn klug_kmsg_seq(p, len): i64 {
+    var i = 0;
+    while (i < len) {
+        i = i + 1;
+        if (load8(p + i - 1) == 44) { break; }         # ',' = 44
+    }
+    var seq = 0 - 1;
+    while (i < len) {
+        var c = load8(p + i);
+        if (c < 48) { break; }
+        if (c > 57) { break; }
+        if (seq < 0) { seq = 0; }
+        seq = seq * 10 + (c - 48);
+        i = i + 1;
+    }
+    return seq;
+}
+
+# When klug gives up on a log that keeps growing. A busy box logs a few records while klug reads, and
+# they belong in the dump. After 65,536 of them klug starts to count laps: it parks `mark` where the
+# log ends by then, and reads up to there. A log that has gone quiet ends inside a lap, complete. One
+# that is still growing after 8 is not going to end.
+# ⛔ RECORDS READ, not how far their numbers have moved: a flood that overwrites faster than klug reads
+# moves them by thousands at a time, and klug would stop with a few dozen lines.
+var KLUG_KMSG_CHASE = 65536;
+var KLUG_KMSG_LAPS = 8;
+# How often one dump asks again, 1 ms apart, when the log says it has ended and klug knows better …
+var KLUG_KMSG_WAITS = 200;
+# … and when klug cannot know. Most false ends are over in 5 ms, and the longest one seen took 10.
+# ⛔ PER DUMP: a record must not refill it. Something that logs every 2 ms would keep klug here for ever.
+var KLUG_KMSG_DOUBTS = 10;
+
 # Drain /dev/kmsg — open as `fd`, O_NONBLOCK — through `reader` (a `&fn(fd, p, len)`
 # returning the bytes read or a negative errno; klug_dump hands it klug_fd_read) into
-# `buf` (`cap` bytes), emitting it batch by batch through klug_emit_lines. Returns 0
-# when the whole log was dumped, 1 when a read or a write failed (what was read before
-# a read failure is still emitted, and said on stderr to be incomplete).
+# `buf` (`cap` bytes), emitting it batch by batch through klug_emit_lines. `mark` is
+# klug_kmsg_mark's second fd, or -1. Returns 0 when the log was dumped to its end, or to where klug
+# gave up on one that keeps growing (that, and a gap, are said on stderr and are no failure), 1 when
+# a read or a write failed (what was read before a read failure is still emitted, and said on stderr
+# to be incomplete), or -1 when there was not one record to read, so `fd` is not the log and nothing
+# was written.
 #
 # ⛔ WHY IT STREAMS. Through 0.2.0 the Linux arm read until the 64 KB buffer was full
 # and stopped. A fresh /dev/kmsg open starts at the OLDEST record, so on any host whose
@@ -623,26 +757,59 @@ fn klug_dump(min_level, buf): i64 {
 # whenever the buffer cannot take another worst-case record, the buffer is reused, and
 # the dump is the whole log at any size.
 #
+# ⛔ AND WHY klug_dump GIVES IT 2 MB (KLUG_KMSG_ROOM). A write can wait as long as the reader likes:
+# `klug | less` sits on its first screen. Records klug has not read by then are still in the ring,
+# where new ones overwrite them, so with a small buffer the newest of what was there when klug was
+# started is lost. With room for all of it, every read comes before the first write. A log longer
+# than that streams, 2 MB ahead of the reader.
+#
+# ⛔ `mark` ENDS IT. The log can grow as fast as klug reads it: another program floods it, or klug's
+# own output is fed back into it, as journald's ForwardToKMsg does. Reading until -EAGAIN never ends
+# then. The first record on `mark` has the number where the log ended when klug started, and how long
+# klug goes on after that is KLUG_KMSG_CHASE's business. Without a `mark` (no second fd) nothing stops
+# it.
+#
+# ⛔ AND -EAGAIN CAN BE A FALSE END. A read stops short of a record that is still being written, however
+# much is finished behind it. On a busy box that is common: in one drain of six or seven of a small
+# ring under a flood, and sometimes on the very first read. It is no end when klug has read nothing
+# yet, or has not reached the number `mark` has, so klug asks again (KLUG_KMSG_WAITS). Otherwise klug
+# cannot tell: SEEK_END parks `mark` at the same unfinished record, and then `mark` has no number
+# either. So klug asks a few times more before it believes one (KLUG_KMSG_DOUBTS), on a quiet box too.
+#
 # Every read is offered at least KLUG_KMSG_REC_MAX bytes (see there: that is what keeps
 # a record from being dropped). One read returns exactly one record WITH its " KEY=VAL"
 # continuation lines, so a batch always ends on a record boundary and the continuation
-# state inside klug_emit_lines never has to cross one.
+# state inside klug_emit_lines never has to cross one. ⛔ ITS NEWLINE MAY BE MISSING: a record the
+# kernel cuts at its size limit can lose it, and the next record then lands on the same line and is
+# scored as part of it. Each non-ASCII byte becomes \xNN, so 510 of them and one ASCII byte after
+# them are enough: through 0.3.3 any program could hide the next kernel error from `klug -e`.
+# The drain puts the newline back. A read that filled all it was offered is not one of those.
 #
 # What a read returns, as devkmsg_read hands it out:
 #   > 0      a record — keep reading.
-#   -EAGAIN  caught up (O_NONBLOCK): the end of the log. So is 0, which /dev/kmsg never returns.
+#   -EAGAIN  caught up (O_NONBLOCK): the end of the log, unless it is a false one (above). 0 is an end
+#            too. /dev/kmsg never returns it; the /dev/null that some containers put there does.
 #   -EPIPE   the kernel overwrote records this reader had not reached and moved it on to the
 #            oldest survivor: the dump has a GAP there. Carry on (dmesg does), and say so on
-#            stderr, because a gap nobody mentions reads as a complete log.
+#            stderr, because a gap nobody mentions reads as a complete log. Before the first record
+#            it is none: the dump just starts at the oldest record there is, as every dump does.
 #   -EINTR   retry (belt-and-braces; klug installs no handlers).
 #   other    a real failure: stop, emit what was read, exit 1.
 # -EPIPE / -EINTR retries are bounded by KLUG_STALL_MAX consecutive non-records, so a
 # reader that never yields one cannot spin klug forever.
-fn klug_kmsg_drain(reader, fd, buf, cap, min_level, writer, mode): i64 {
+fn klug_kmsg_drain(reader, fd, mark, buf, cap, min_level, writer, mode): i64 {
     var off = 0;                                        # bytes in the current batch
     var total = 0;                                      # bytes read, every batch
     var tagged = 0;                                     # severity-tagged lines, every batch
-    var gap = 0;                                        # an -EPIPE was seen
+    var records = 0;                                    # reads that returned one
+    var last = 0 - 1;                                   # the number of the last one
+    var end = 0 - 1;                                    # the number `mark` has, once it has one
+    var past = 0;                                       # records read from there on
+    var laps = 0;                                       # times `mark` was parked again
+    var waits = 0;                                      # times klug knew the log's end for a false one
+    var doubts = 0;                                     # times it could not know, and asked again
+    var grew = 0;                                       # the log outran the chase
+    var gap = 0;                                        # an -EPIPE was seen between two records
     var failed = 0;                                     # a read failed for real
     var stall = 0;                                      # consecutive retries without a record
     var t = 0;
@@ -654,23 +821,49 @@ fn klug_kmsg_drain(reader, fd, buf, cap, min_level, writer, mode): i64 {
             tagged = tagged + t;
             off = 0;
         }
+        # `mark` is read into the room the next read is about to use: nothing is kept but the number.
+        if (end < 0 && (records & 63) == 0) { end = klug_kmsg_end(reader, mark, buf + off, cap - off); }
         var m = fncall3(reader, fd, buf + off, cap - off);
-        if (m > 0) { off = off + m; total = total + m; stall = 0; }
-        else {
+        if (m == KLUG_EAGAIN && end < 0) { end = klug_kmsg_end(reader, mark, buf + off, cap - off); }
+        if (m > 0) {
+            last = klug_kmsg_seq(buf + off, m);
+            if (end >= 0 && last >= end) {
+                past = past + 1;
+                if (past >= KLUG_KMSG_CHASE) {
+                    if (laps == KLUG_KMSG_LAPS) { grew = 1; draining = 0; }
+                    laps = laps + 1;
+                    end = 0 - 1;
+                    syscall(SYS_LSEEK, mark, 0, 2);     # SEEK_END
+                }
+            }
+            if (m < cap - off) {
+                if (load8(buf + off + m - 1) != 10) { store8(buf + off + m, 10); m = m + 1; }
+            }
+            off = off + m;
+            total = total + m;
+            stall = 0;
+            records = records + 1;
+        } else {
             var retry = 0;
-            if (m == KLUG_EPIPE) { gap = 1; retry = 1; }
+            if (m == KLUG_EPIPE) { retry = 1; if (records > 0) { gap = 1; } }
             if (m == KLUG_EINTR) { retry = 1; }
             if (retry == 1) {
                 if (stall >= KLUG_STALL_MAX) { failed = 1; draining = 0; }
                 stall = stall + 1;
+            } elif (m == KLUG_EAGAIN && (records == 0 || last + 1 < end)) {
+                if (waits >= KLUG_KMSG_WAITS) { failed = 1; draining = 0; }
+                waits = waits + 1;
+                syscall(SYS_POLL, 0, 0, 1);             # 1 ms
+            } elif (m == KLUG_EAGAIN && doubts < KLUG_KMSG_DOUBTS) {
+                doubts = doubts + 1;
+                syscall(SYS_POLL, 0, 0, 1);
             } else {
-                if (m != 0) {
-                    if (m != KLUG_EAGAIN) { failed = 1; }
-                }
+                if (m != 0 && m != KLUG_EAGAIN) { failed = 1; }
                 draining = 0;
             }
         }
     }
+    if (total == 0) { return 0 - 1; }
     t = klug_emit_lines(min_level, buf, off, KLUG_SRC_KMSG, writer, mode);
     if (t < 0) { return klug_emit_done(min_level, t, total); }
     tagged = tagged + t;
@@ -678,12 +871,17 @@ fn klug_kmsg_drain(reader, fd, buf, cap, min_level, writer, mode): i64 {
         klug_err_line("klug: the kernel overwrote /dev/kmsg records before klug reached them —");
         klug_err_line("      the dump has a GAP (the log moved faster than it was read).");
     }
+    if (grew == 1) {
+        klug_err_line("klug: the log kept growing while klug read it, so klug stopped: the dump does not");
+        klug_err_line("      have everything since klug was started.");
+    }
     if (failed == 1) {
         klug_err_line("klug: kernel log read failed — the dump is INCOMPLETE");
         return 1;
     }
     return klug_emit_done(min_level, tagged, total);
 }
+#endif
 
 # Write the lines of `buf[0..n)` that score at or above `min_level` under the `src`
 # lens, through `writer` (see klug_write_loop) with zero-return policy `mode`.
@@ -712,10 +910,9 @@ fn klug_emit_done(min_level, t, n): i64 {
     # Said on stderr, so stdout stays byte-exact for `klug -w | grep …` and the exit code stays 0
     # (this is a diagnostic about the corpus, not a failure of the dump).
     if (t == 0) {
-        klug_err_line("klug: no severity-tagged lines in the log — this filter matched nothing");
-        klug_err_line("      because the log carries no severity tags ([I]/[W]/[E] on agnos, a");
-        klug_err_line("      <pri> on /dev/kmsg), NOT because there are no warnings. Use a bare");
-        klug_err_line("      `klug` (or `klug | grep -i panic`) instead.");
+        klug_err_line("klug: no line of this log starts with a severity tag of the kernel's ([I]/[W]/[E]");
+        klug_err_line("      on agnos, a <pri> on Linux), so there is nothing to filter by. This does NOT");
+        klug_err_line("      mean there are no warnings: use `klug | grep -i panic`, or the whole log.");
     }
     return 0;
 }
@@ -723,58 +920,57 @@ fn klug_emit_done(min_level, t, n): i64 {
 # Write the lines of `buf[0..n)` that score at or above `min_level` under the `src` lens
 # through `writer` with policy `mode` — klug_emit without the verdict, so a log that
 # arrives in batches (klug_kmsg_drain) can be emitted piece by piece and judged once.
-# Returns the number of severity-tagged lines seen (>= 0; the unfiltered fast path does
-# not count them and returns 0), or -1 on a write failure.
+# Returns the number of lines the KERNEL tagged (>= 0; the unfiltered fast path does not count
+# them and returns 0), or -1 on a write failure.
+#
+# ⛔ WHY IT COUNTS. The three call sites of agnos's klug_info / klug_warn / klug_err sit inside
+# `#ifdef EXEC_SELFTEST` (core/main.cyr, agnos 1.58.2), which is off in every production build, so a
+# real agnos log has NO tagged lines: `klug -w` prints nothing and exits 0, exactly as on a box with
+# no warnings. The count is what lets klug_emit_done tell the two apart. On the Linux sources
+# every header is a tag, whatever its level.
+# ⚠ On the ring a program can print "[I] ready" too. Once a line has shown the kernel's uptime field,
+# only tags behind that field are the kernel's, and a bare one no longer counts. (It is still
+# printed if it passes: -w/-e may show too much, never too little.)
 fn klug_emit_lines(min_level, buf, n, src, writer, mode): i64 {
-    if (n <= 0) { return 0; }
-    var rc = 0;
-    # Fast path: no filtering → one write of the whole log.
+    # Fast path: no filtering → the whole log at once.
     if (min_level == KLUG_LVL_ALL) {
-        if (klug_write_loop(writer, mode, buf, n) != 0) { return 0 - 1; }
+        if (klug_put(writer, mode, src, buf, n) != 0) { return 0 - 1; }
         return 0;
     }
-    # Filtered: emit line-by-line, dropping lines below min_level. Adjacent passing
-    # lines are contiguous in buf, so they are coalesced into ONE write: a run is
-    # held open across consecutive passing lines and flushed when a dropped line
-    # (or the end) breaks it. Byte-for-byte identical output to a per-line emit,
-    # but 1 write instead of up to ~2400 — and on agnos each of those writes takes
-    # fs_spin_lock and drives a full ext2 read-modify-write to the device.
-    var i = 0;
-    var start = 0;
-    var run_start = 0 - 1;                              # -1 = no run open
-    var run_end = 0;
-    var tagged = 0;                                     # lines carrying ANY recognized severity tag
-    var last_level = KLUG_LVL_ALL;                      # the last record's level — /dev/kmsg continuations inherit it
+    # Filtered: line by line, dropping lines below min_level. Adjacent passing lines are contiguous
+    # in buf, so they are coalesced into ONE write: a run is held open across consecutive passing
+    # lines and flushed when a dropped line (or the end) breaks it. Byte-for-byte identical output
+    # to a per-line emit, but 1 write instead of up to ~2400 — and on agnos each of those writes
+    # takes fs_spin_lock and drives a full ext2 read-modify-write to the device.
+    var i = 0;                                          # start of the line in hand
+    var run = 0 - 1;                                    # start of the open run; -1 = none
+    var level = KLUG_LVL_ALL;                           # the last line's; a continuation inherits it
+    var tagged = 0;
+    var stamped = 0;                                    # a ring line had the kernel's uptime field
     while (i < n) {
-        if (load8(buf + i) == 10) {                    # '\n' = 10
-            tagged = tagged + klug_has_level_tag(buf + start, i - start + 1, src);
-            last_level = klug_line_level(buf + start, i - start + 1, src, last_level);
-            if (last_level >= min_level) {
-                if (run_start < 0) { run_start = start; }
-                run_end = i + 1;
-            } else {
-                if (run_start >= 0) {
-                    if (klug_write_loop(writer, mode, buf + run_start, run_end - run_start) != 0) { rc = 1; }
-                    run_start = 0 - 1;
-                }
-            }
-            start = i + 1;
+        var end = i;                                    # past its newline; the last line may have none
+        while (end < n) {
+            end = end + 1;
+            if (load8(buf + end - 1) == 10) { break; }  # '\n' = 10
         }
-        if (rc != 0) { i = n; } else { i = i + 1; }
+        var tag = klug_tag_level(buf + i, end - i, src);
+        level = klug_line_level(buf + i, tag, src, level);
+        if (src == KLUG_SRC_RING) {
+            if (klug_time_prefix_len(buf + i, end - i) > 0) {
+                if (stamped == 0) { stamped = 1; tagged = 0; }
+            } elif (stamped == 1) { tag = 0 - 1; }
+        }
+        if (tag >= 0) { tagged = tagged + 1; }
+        if (level >= min_level) {
+            if (run < 0) { run = i; }
+        } elif (run >= 0) {
+            if (klug_put(writer, mode, src, buf + run, i - run) != 0) { return 0 - 1; }
+            run = 0 - 1;
+        }
+        i = end;
     }
-    if (rc == 0) {
-        if (start < n) {                                # trailing partial line
-            tagged = tagged + klug_has_level_tag(buf + start, n - start, src);
-            last_level = klug_line_level(buf + start, n - start, src, last_level);
-            if (last_level >= min_level) {
-                if (run_start < 0) { run_start = start; }
-                run_end = n;
-            }
-        }
-        if (run_start >= 0) {
-            if (klug_write_loop(writer, mode, buf + run_start, run_end - run_start) != 0) { rc = 1; }
-        }
+    if (run >= 0) {
+        if (klug_put(writer, mode, src, buf + run, n - run) != 0) { return 0 - 1; }
     }
-    if (rc != 0) { return 0 - 1; }
     return tagged;
 }
